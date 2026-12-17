@@ -13,6 +13,18 @@ original.
 
 Feel free to make improvements. If you do, open an issue or a pull request and let me know.
 
+## Install (VODKA)
+
+1. Download [release/PoolPlus-3.0.0-vodkafix.9.zip](release/PoolPlus-3.0.0-vodkafix.9.zip) (click it, then the download button).
+2. Close the game. Copy the zip's `plugins` and `scripts` folders into your `vodka-win64` folder (next to the existing
+   `plugins` and `scripts` folders), so you end up with `plugins\PoolPlus.asi`, `plugins\PoolPlus.ini` and
+   `scripts\poolplus_hud.luau`. Needs VISE 0.6.2 or newer.
+3. Start the game and walk up to a pool table. F2 opens the settings menu, Ctrl+F2 turns the whole mod off and on.
+
+If you already have `PoolPlus.ini` set up, keep yours: the new keys get their defaults.
+
+To build it yourself, see "Building" further down (Visual Studio 2022 Build Tools and the VISE Developer SDK).
+
 ## What this fork adds
 
 - **Works under VODKA 0.7.5** (VISE 0.6.2). The original's 9-ball end-of-game bug and wrong-ball computer shots are fixed.
