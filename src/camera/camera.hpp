@@ -26,5 +26,13 @@ int key();
 void stop();
 // From the plugin's shutdown (no natives): close the pad, forget the host.
 void detach();
+// vodkafix.5, for the settings menu (from a tick): [camera] stay_on and the overhead height (saved to the ini).
+bool stayOn();
+bool overheadOn();  // vodkafix.8: the overhead view is toggled on
+int padButton();  // 0 none (keyboard only), 1 R3, 2 L3
+void setPadButton(int b);
+void setStayOn(bool on);
+float height();
+void setHeight(float h);
 
 }  // namespace poolplus::camera

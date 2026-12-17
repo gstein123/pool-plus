@@ -26,5 +26,7 @@ void keys(int& key8, int& key9);
 void stop(const char* why);
 // From the plugin's shutdown (no natives): breakpoints off, mailbox and pad closed, host forgotten.
 void detach();
+// vodkafix: a pool game is being followed (8-ball or 9-ball). From a tick.
+bool inPoolGame();
 
 }  // namespace poolplus::nineball

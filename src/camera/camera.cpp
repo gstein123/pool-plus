@@ -26,6 +26,7 @@
 #include <hidsdi.h>
 #include <xinput.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +38,8 @@
 #include <vise_natives.hpp>
 
 #include "camera.hpp"
+#include "../nineball/nineball.hpp"  // vodkafix: inPoolGame()
+#include "../common/board.hpp"        // vodkafix: the scoreboard shows only over the overhead view
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -62,6 +65,8 @@ int g_key = 0;
 std::vector<uint64_t> g_tableModels{0x85D0327384C390FCull};  // the bar's pool table
 bool g_anyTable = false;
 bool g_flip = false;  // turn the fixed view round, end for end
+float g_frameHalf = 1.0f;   // vodkafix.4: half the table height in view, from the ini's height and fov
+bool g_stayOn = true;  // vodkafix [camera] stay_on: during a pool game keep the overhead view in front when the game switches cameras
 BYTE g_dsMask = 0x80;          // DualSense buttons byte: L3 0x40, R3 0x80
 WORD g_xiMask = XINPUT_GAMEPAD_RIGHT_THUMB;
 
@@ -88,7 +93,11 @@ void loadSettings() {
     wchar_t btn[16];
     GetPrivateProfileStringW(L"camera", L"button", L"r3", btn, 16, ini.c_str());
     if (_wcsicmp(btn, L"l3") == 0) { g_dsMask = 0x40; g_xiMask = XINPUT_GAMEPAD_LEFT_THUMB; }
+    // vodkafix.8: "off" = no controller button (the game's own pool camera is on R3 too: both switched at once)
+    if (_wcsicmp(btn, L"off") == 0 || _wcsicmp(btn, L"none") == 0) { g_dsMask = 0; g_xiMask = 0; }
     g_flip = GetPrivateProfileIntW(L"camera", L"flip", 0, ini.c_str()) != 0;
+    g_stayOn = GetPrivateProfileIntW(L"camera", L"stay_on", 1, ini.c_str()) != 0;
+    g_frameHalf = g_height * tanf(g_tableFov * 0.5f / 57.29578f);
     wchar_t models[512];
     GetPrivateProfileStringW(L"camera", L"table_models", L"", models, 512, ini.c_str());
     if (_wcsicmp(models, L"any") == 0) {
@@ -225,6 +234,22 @@ float g_useFov;
 bool g_on;                 // toggled on by the button
 Vec3 g_pose;
 float g_poseYaw, g_poseFov;
+// vodkafix.4: numpad + / - (or ] / [) raise and lower the overhead view while it is up. The view keeps the same piece
+// of table in frame (the lens zooms as it goes up) and the lamp stays hidden; the new height is saved in PoolPlus.ini.
+float g_liveH = 0;          // the height in use (0: g_height)
+float g_tableZ = 0;         // the cloth's height under the view
+ULONGLONG g_heightSaveAt = 0;
+float liveHeight() { return g_liveH > 0 ? g_liveH : g_height; }
+float liveFov(float h) { return 2.0f * atanf(g_frameHalf / h) * 57.29578f; }
+float liveNear(float h) { return std::max(0.2f, h - 0.85f); }  // nothing above 0.85 m over the cloth is drawn (the lamp)
+// vodkafix.5: the room's ceiling over the table (0 = none found). Above it the game stops drawing the room (the
+// overhead view went brown at 4.5 m in the bar), so the view never goes higher than just under it.
+float g_ceiling = 0;
+float usedHeight() {
+    float h = liveHeight();
+    if (g_ceiling > 0) h = std::min(h, std::max(1.2f, g_ceiling - 0.15f));
+    return h;
+}
 
 template <typename R, typename... A>
 R call(uint64_t hash, const A&... a) { return g_inv.call<R>(hash, a...); }
@@ -320,6 +345,35 @@ bool findTable(const NativeHandle& me, float x, float y, float surface, float& t
     return false;
 }
 
+// vodkafix.5: straight-up rays from four spots round the table (not its middle, where the lamp hangs), from 1.3 m over
+// the cloth (above heads and the cue) to 15 m. The highest hit is taken as the ceiling.
+float ceilingOver(const NativeHandle& me, float cx, float cy, float tz, float yaw) {
+    vise::game::World world(g_inv);
+    float fx = -sinf(yaw), fy = cosf(yaw), rx = cosf(yaw), ry = sinf(yaw);
+    static const float off[4][2] = {{0.9f, 0.45f}, {-0.9f, 0.45f}, {0.9f, -0.45f}, {-0.9f, -0.45f}};
+    float best = 0;
+    int hits = 0;
+    for (auto& o : off) {
+        float x = cx + rx * o[0] + fx * o[1], y = cy + ry * o[0] + fy * o[1];
+        auto hit = world.raycast(Vec3{x, y, tz + 1.3f}, Vec3{x, y, tz + 15.0f}, -1, me, 7);
+        if (!hit || !hit->hit) continue;
+        hits++;
+        best = std::max(best, hit->coords.z - tz);
+    }
+    static float logged = -1;
+    if (best != logged) {
+        logged = best;
+        char msg[200];
+        if (hits)
+            sprintf_s(msg, "Pool+ camera: ceiling %.2f m over the table (%d of 4 rays): the overhead view stays below %.2f m", best, hits,
+                      std::max(1.2f, best - 0.15f));
+        else
+            sprintf_s(msg, "Pool+ camera: no ceiling found over the table: the overhead view uses the height as set");
+        logLine(msg);
+    }
+    return hits ? best : 0;
+}
+
 // Where the overhead camera goes, from the game camera: the point its view ray
 // meets the table surface. False when it isn't looking down at a table near the player.
 bool overheadPose(Vec3& pos, float& yaw) {
@@ -344,8 +398,11 @@ bool overheadPose(Vec3& pos, float& yaw) {
     float tx, ty, tz, tyaw;
     if (findTable(me, hx, hy, surface, tx, ty, tz, tyaw)) {
         yaw = tyaw;
-        pos = Vec3{tx, ty, tz + g_height};
-        g_useFov = g_tableFov;
+        g_tableZ = tz;
+        g_ceiling = ceilingOver(me, tx, ty, tz, tyaw);
+        float h = usedHeight();
+        pos = Vec3{tx, ty, tz + h};
+        g_useFov = liveFov(h);
         return true;
     }
     return false;  // not over a pool table: R3 does nothing
@@ -359,7 +416,7 @@ void startOverhead(const Vec3& pos, float yaw) {
     cams.set_rot(g_cam, Vec3{-1.5707f, 0.0f, yaw}, 2, true);
     cams.set_fov(g_cam, g_useFov);
     // Above the table hangs a lamp: start drawing past it.
-    g_inv.invoke_void(N::CAMERA::SET_CAM_NEAR_CLIP, g_cam, g_nearClip);
+    g_inv.invoke_void(N::CAMERA::SET_CAM_NEAR_CLIP, g_cam, std::max(0.2f, g_nearClip + (usedHeight() - g_height)));
     cams.set_active(g_cam, true);
     cams.render_script_cams(true, false, 0, true, false, 0);
 }
@@ -383,9 +440,74 @@ void stopOverhead() {
 bool g_was;
 // The pool game also changes its camera on R3: for a moment after our press, keep ours in front.
 ULONGLONG g_holdUntil = 0;
+// vodkafix: stay_on. Count the times ours is put back in front; if the game takes the view back nearly every frame,
+// stop fighting it (the old way: step aside and come back) until the view is toggled again.
+ULONGLONG g_fightFrom = 0;
+int g_fights = 0;
+bool g_fightOff = false;
+bool g_fightLogged = false;
 
+bool keyDown(int vk) {
+    if (!(GetAsyncKeyState(vk) & 0x8000)) return false;
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+// The overhead height, now (on the view if it is up) and saved to the ini a moment later.
+void applyHeight(float want) {
+    float h = std::clamp(want, 1.5f, 15.0f);
+    if (h == liveHeight()) return;
+    g_liveH = h;
+    g_heightSaveAt = GetTickCount64() + 1500;
+    h = usedHeight();  // never above the ceiling
+    g_poseFov = liveFov(h);
+    if (g_tableZ != 0) g_pose.z = g_tableZ + h;
+    if (!g_on || g_cam == 0 || !camExists(g_cam)) return;
+    vise::game::Camera cams(g_inv);
+    g_useFov = g_poseFov;
+    cams.set_coord(g_cam, g_pose, true);
+    cams.set_fov(g_cam, g_useFov);
+    g_inv.invoke_void(N::CAMERA::SET_CAM_NEAR_CLIP, g_cam, std::max(0.2f, g_nearClip + (h - g_height)));
+}
+
+// vodkafix.4: raise / lower the overhead view live.
+void heightKeys() {
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    float dt = last ? std::min(0.05f, (now - last) / 1000.0f) : 0.0f;
+    last = now;
+    if (g_heightSaveAt && now >= g_heightSaveAt) {
+        g_heightSaveAt = 0;
+        float h = liveHeight();
+        wchar_t v[32];
+        swprintf_s(v, L"%.2f", h);
+        WritePrivateProfileStringW(L"camera", L"height", v, g_ini.c_str());
+        swprintf_s(v, L"%.1f", liveFov(h));
+        WritePrivateProfileStringW(L"camera", L"table_fov", v, g_ini.c_str());
+        swprintf_s(v, L"%.2f", g_nearClip + (h - g_height));
+        WritePrivateProfileStringW(L"camera", L"near_clip", v, g_ini.c_str());
+        char msg[160];
+        sprintf_s(msg, "Pool+ camera: height %.2f m (fov %.1f) saved in PoolPlus.ini", h, liveFov(h));
+        logLine(msg);
+    }
+    if (!g_on || g_cam == 0 || !camExists(g_cam)) return;
+    int dir = (keyDown(VK_ADD) || keyDown(VK_OEM_6) ? 1 : 0) - (keyDown(VK_SUBTRACT) || keyDown(VK_OEM_4) ? 1 : 0);
+    if (!dir || dt <= 0) return;
+    applyHeight(liveHeight() * (1.0f + 0.6f * dir * dt));
+}
+
+void onTickInner();
 void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
+    onTickInner();
+    heightKeys();
+    poolplus::board::g_overhead = g_on && g_cam != 0 && call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam);
+}
+
+void onTickInner() {
     bool h = held();
     bool pressed = h && !g_was;
     g_was = h;
@@ -403,6 +525,8 @@ void VISE_CALL onTick(void*, double) {
                 g_poseFov = g_useFov;
                 startOverhead(pos, yaw);
                 g_holdUntil = GetTickCount64() + 1500;
+                g_fightOff = false;
+                g_fights = 0;
             }
         }
     } else if (g_on) {
@@ -419,6 +543,28 @@ void VISE_CALL onTick(void*, double) {
             vise::game::Camera cams(g_inv);
             cams.set_active(g_cam, true);
             cams.render_script_cams(true, false, 0, true, false, 0);
+        } else if (g_stayOn && !g_fightOff && g_cam != 0 && camExists(g_cam) && poolplus::nineball::inPoolGame() &&
+                   !call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam)) {
+            // vodkafix: in a pool game the stick (aiming) and each shot switch the game to its own camera. Rather than
+            // drop ours and rebuild it later (the view jumping back and forth), put ours straight back in front.
+            ULONGLONG now = GetTickCount64();
+            if (now - g_fightFrom > 2000) {
+                g_fightFrom = now;
+                g_fights = 0;
+            }
+            if (++g_fights > 45) {
+                g_fightOff = true;
+                logLine("Pool+ camera: stay_on: the game takes its camera back nearly every frame here; the overhead view steps aside "
+                        "for its camera as before (until the view is toggled again)");
+            } else {
+                if (!g_fightLogged) {
+                    g_fightLogged = true;
+                    logLine("Pool+ camera: stay_on: the game switched to its own camera during the pool game; the overhead view stays in front");
+                }
+                vise::game::Camera cams(g_inv);
+                cams.set_active(g_cam, true);
+                cams.render_script_cams(true, false, 0, true, false, 0);
+            }
         } else if (g_cam != 0 && (!camExists(g_cam) || !call<bool>(N::CAMERA::IS_CAM_RENDERING, g_cam))) {
             // The pool game's shot camera (or a cutscene) took over: drop ours without touching
             // what is shown, and come back once the game's own camera is back.
@@ -443,11 +589,28 @@ void attach(const vise::Host& api, HMODULE module, const std::wstring& ini) {
     g_inv.bind(api);
     char msg[160];
     sprintf_s(msg, "Pool+ camera: %s toggles the overhead view at a pool table (height %.2f m, fov %.0f)",
-              g_dsMask == 0x40 ? "L3" : "R3", g_height, g_tableFov);
+              g_dsMask == 0x40 ? "L3" : g_dsMask ? "R3" : "no controller button (keyboard only)", g_height, g_tableFov);
     logLine(msg);
 }
 
 void VISE_CALL tick(void* user, double dt) { onTick(user, dt); }
+
+bool overheadOn() { return g_on; }
+int padButton() { return g_dsMask == 0x80 ? 1 : g_dsMask == 0x40 ? 2 : 0; }
+void setPadButton(int b) {
+    g_dsMask = b == 1 ? 0x80 : b == 2 ? 0x40 : 0;
+    g_xiMask = b == 1 ? XINPUT_GAMEPAD_RIGHT_THUMB : b == 2 ? XINPUT_GAMEPAD_LEFT_THUMB : 0;
+    WritePrivateProfileStringW(L"camera", L"button", b == 1 ? L"r3" : b == 2 ? L"l3" : L"off", g_ini.c_str());
+}
+bool stayOn() { return g_stayOn; }
+void setStayOn(bool on) {
+    g_stayOn = on;
+    WritePrivateProfileStringW(L"camera", L"stay_on", on ? L"1" : L"0", g_ini.c_str());
+}
+float height() { return usedHeight(); }
+void setHeight(float h) {
+    if (g_inv.ready()) applyHeight(h);
+}
 
 int key() { return g_key; }
 
@@ -461,6 +624,7 @@ void stop() {
 }
 
 void detach() {
+    poolplus::board::g_overhead = false;
     if (!g_host) return;
     hidClose();
     logLine("Pool+ camera: unloaded");

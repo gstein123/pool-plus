@@ -7,3 +7,7 @@ dist/
 vise-sdk/
 ignition-entry.json
 __pycache__/
+
+# local
+*.log
+nineball-research/

@@ -1,3 +1,35 @@
+# Pool+ (VODKA fix)
+
+A fork of [Pool+ by jayem1427](https://github.com/jayem1427/pool-plus), fixed to run under VODKA and expanded with
+8-ball rules, a scoreboard, an in-game settings menu and more. All credit for the original mod (the overhead camera,
+9-ball, the computer opponent and the reverse engineering behind them) goes to jayem1427. MIT license, same as the
+original.
+
+**Based on [Pool+ by jayem1427](https://github.com/jayem1427/pool-plus).** I made all of these changes with Claude
+(Anthropic's AI): the fixes, the new features and the reverse engineering of the game's pool code.
+
+**This is a work in progress.** Some features are still being tested and the code still writes research lines to
+`vise.log`. See [CHANGELOG.md](CHANGELOG.md) for everything this fork changes.
+
+Feel free to make improvements. If you do, open an issue or a pull request and let me know.
+
+## What this fork adds
+
+- **Works under VODKA 0.7.5** (VISE 0.6.2). The original's 9-ball end-of-game bug and wrong-ball computer shots are fixed.
+- **F2 settings menu** in game. Every option below can be switched on or off there, and it saves to `PoolPlus.ini`.
+- **Master switch:** Ctrl+F2 turns the whole mod off (the game plays as if it isn't installed) and back on.
+- **8-ball rules:** open table after the break, a cushion required after contact, potting the opponent's ball is not a foul.
+- **Scoreboard** over the overhead view (balls left for each side, whose turn). G hides or shows it.
+- **Aim lines:** hide the object ball's path and the cue ball's path after contact, each on its own.
+- **Lit ball:** only lights the ball the cue ball will hit first, straight (no banks). In progress.
+- **Ball in hand anywhere** on the table, not just behind the head string, with stick movement that follows the overhead view.
+- **Watch the computer's shots:** a wide view of the table instead of the close-up of the opponent's face.
+- **Computer skill** works in 8-ball too.
+- **Overhead view:** controller button can be R3, L3 or off (R3 clashed with the game's own camera), adjustable height
+  (numpad + / -), stays below the ceiling.
+
+---
+
 # Pool+
 
 ![Pool+](docs/cover.png)

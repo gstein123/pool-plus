@@ -365,6 +365,12 @@ volatile uint64_t g_rules8Group; // 1.7.1: the ball 8 group cell this session se
 uint64_t g_rulesCodeOk;         // the code start whose signatures matched (0 none yet)
 uint64_t g_rulesCodeBad;        // ... or did not
 int g_rulesBadSig = -1;
+// vodkafix: open table after the break in 8-ball ([vodkafix] open_table_8ball). At the break's hit (both groups
+// open, all fifteen object balls "on the table") bit 18 is set, so the script gives out no groups on the break; at
+// the next hit it is cleared again, so the first legal pot after the break decides the groups. 0 before the break,
+// 1 bit 18 set by us for the break, 2 done for this game. Reset by the tick when a game ends or is racked again.
+bool g_open8;
+volatile LONG g_open8State;
 RulesRec g_rr[kRulesRing];
 volatile LONG g_rrHead;
 LONG g_rrRead;
@@ -432,6 +438,30 @@ void rulesAtHit(const RunInfo& ri, bool nine) {
             r.nWrites = 1;
             r.done[0] = rulesPut(r.writes[0].addr, r.writes[0].width, r.writes[0].was, r.writes[0].now, &r.found[0]);
         }
+        if (g_open8 && r.nWrites < nb::take::kMaxBaseWrites) {
+            bool allOn = true;
+            for (int slot = 1; slot < nb::kBalls; slot++) allOn = allOn && v.ball[slot].state == nb::take::kOnTable;
+            bool bothOpen = v.group[0] == nb::take::kOpen && v.group[1] == nb::take::kOpen;
+            LONG st = g_open8State;
+            uint64_t at = v.game + nb::take::kGameFlags;
+            int k = r.nWrites;
+            if (st == 0 && allOn && bothOpen && !(v.flags & nb::take::kGroupsOut)) {
+                r.writes[k] = nb::take::Write{at, 4, v.flags, v.flags | nb::take::kGroupsOut, "open table: bit 18 set for the break (no groups from it)"};
+                r.done[k] = rulesPut(at, 4, v.flags, v.flags | nb::take::kGroupsOut, &r.found[k]);
+                r.nWrites++;
+                if (r.done[k]) g_open8State = 1;
+            } else if (st == 1) {
+                // the shot after the break: groups may be given out again (whatever the cell holds now)
+                if (v.flags & nb::take::kGroupsOut) {
+                    r.writes[k] = nb::take::Write{at, 4, v.flags, v.flags & ~nb::take::kGroupsOut, "open table: bit 18 cleared after the break"};
+                    r.done[k] = rulesPut(at, 4, v.flags, v.flags & ~nb::take::kGroupsOut, &r.found[k]);
+                    r.nWrites++;
+                }
+                g_open8State = 2;
+            } else if (st == 0 && !allOn) {
+                g_open8State = 2;  // we came in after the break: leave this game alone
+            }
+        }
     } else if (r.ok) {
         r.nWrites = nb::take::planBase(v, r.writes, nb::take::kMaxBaseWrites);
         for (int i = 0; i < r.nWrites; i++)
@@ -489,7 +519,9 @@ LONG CALLBACK onException(EXCEPTION_POINTERS* ep) {
         ev.seq = e + 1;
     }
     if (slot == 0 && g_icOn) intercept(ri, nc);  // after the event: the event keeps the script's own arguments
-    if (slot == 0 && g_rulesOn) rulesAtHit(ri, g_rulesNine != 0);
+    // The plugin's own call (the 1.4 way, nativeHit) is not the script's hit: leave it to the takeover,
+    // as intercept() does, or the takeover stands down on it ("not called by a script").
+    if (slot == 0 && g_rulesOn && GetCurrentThreadId() != g_ownTid) rulesAtHit(ri, g_rulesNine != 0);
     if (!g_resOn) return EXCEPTION_CONTINUE_EXECUTION;
     uint64_t caller = 0;
     vrd(c->Rsp, &caller, 8);

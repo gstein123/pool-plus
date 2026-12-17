@@ -58,6 +58,8 @@
 #include "intercept.hpp"
 #include "takeover.hpp"
 #include "nineball.hpp"
+#include "../common/board.hpp"  // vodkafix: the scoreboard
+#include "../camera/camera.hpp"  // vodkafix.5: the menu sets the camera's settings
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "hid.lib")
@@ -155,6 +157,24 @@ bool usableKey(int vk) {
     return true;
 }
 
+// vodkafix settings ([vodkafix] in PoolPlus.ini; every feature can be switched off on its own)
+bool g_xGroup = true;        // group_indicator: your group (solids / stripes / on the 8) on screen in 8-ball
+int g_xGroupKey = 'G';       // group_key: shows it again (0 = no key)
+bool g_xBih = true;          // ball_in_hand_anywhere: after the opponent's foul, move the cue ball anywhere
+float g_xBihSpeed = 0.40f;   // ball_in_hand_speed: metres per second the cue ball moves while a direction is held
+bool g_xOpen8 = true;        // open_table_8ball: the break gives no groups
+bool g_xRail8 = true;        // rail_rule_8ball: after the first contact a ball must go down or touch a cushion
+bool g_xBoard = true;        // scoreboard: the bar over the overhead view (B)
+int g_xBihTestKey = 0;      // ball_in_hand_test_key: gives you ball in hand on your turn (for trying it out); 0 = none
+bool g_xHideObjPath = false;  // hide_object_path: the game's line of where the object ball goes
+bool g_xHideCuePath = false;
+bool g_xDirectHighlight = true;
+bool g_xWatchCpu = true;  // watch_computer: a wide view of the table on the computer's turn instead of the close-up  // direct_highlight_only: the game lights a ball only when the cue ball meets it first, straight  // hide_cue_path: the game's line of where the cue ball goes after contact
+int g_xMenuKey = VK_F2;      // menu_key: opens the Pool+ settings menu (0 = no menu)
+bool g_xWalkLog = true;      // log_walk: research lines on how the game walks you round the table
+bool g_xOppPot = true;       // legal_opponent_pot_8ball: own group hit first, only the other group potted: no foul
+float g_xWalk = 3.0f;        // walk_speed: how fast your character walks round the table in a pool game (1 = the game's own)
+bool g_walkSet = false;      // the override was set (so it is put back to 1 when the game ends)
 bool g_researchWanted, g_researchFull, g_researchDumps;
 std::vector<uint32_t> g_probeList;
 
@@ -205,6 +225,32 @@ void loadSettings() {
     }
     g_marker = iniInt(ini, L"nineball", L"ball_marker", 1) != 0;
     g_markerMs = static_cast<int>(std::clamp(iniFloat(ini, L"nineball", L"marker_seconds", 3.0f), 1.0f, 10.0f) * 1000.0f);
+    g_xGroup = iniInt(ini, L"vodkafix", L"group_indicator", 1) != 0;
+    {
+        int k = iniInt(ini, L"vodkafix", L"group_key", 'G');
+        g_xGroupKey = k == 0 ? 0 : usableKey(k) ? k : 'G';
+    }
+    g_xBih = iniInt(ini, L"vodkafix", L"ball_in_hand_anywhere", 1) != 0;
+    g_xBihSpeed = std::clamp(iniFloat(ini, L"vodkafix", L"ball_in_hand_speed", 0.40f), 0.05f, 2.0f);
+    g_xOpen8 = iniInt(ini, L"vodkafix", L"open_table_8ball", 1) != 0;
+    g_xRail8 = iniInt(ini, L"vodkafix", L"rail_rule_8ball", 1) != 0;
+    g_xBoard = iniInt(ini, L"vodkafix", L"scoreboard", 1) != 0;
+    g_xOppPot = iniInt(ini, L"vodkafix", L"legal_opponent_pot_8ball", 1) != 0;
+    g_xWalkLog = iniInt(ini, L"vodkafix", L"log_walk", 1) != 0;
+    g_xHideObjPath = iniInt(ini, L"vodkafix", L"hide_object_path", 0) != 0;
+    g_xHideCuePath = iniInt(ini, L"vodkafix", L"hide_cue_path", 0) != 0;
+    g_xDirectHighlight = iniInt(ini, L"vodkafix", L"direct_highlight_only", 1) != 0;
+    g_xWatchCpu = iniInt(ini, L"vodkafix", L"watch_computer", 1) != 0;
+    {
+        int k = iniInt(ini, L"vodkafix", L"menu_key", VK_F2);
+        g_xMenuKey = k != 0 && usableKey(k) ? k : 0;
+    }
+    {
+        int k = iniInt(ini, L"vodkafix", L"ball_in_hand_test_key", 0);
+        g_xBihTestKey = k != 0 && usableKey(k) ? k : 0;
+    }
+    g_xWalk = std::clamp(iniFloat(ini, L"vodkafix", L"walk_speed", 3.0f), 1.0f, 10.0f);
+    poolplus::board::g_enabled = g_xBoard;
     g_log8 = iniInt(ini, L"debug", L"log_8ball_shots", 1) != 0;
     g_logThreads = iniInt(ini, L"debug", L"log_script_threads", 1) != 0;
     g_verbose = iniInt(ini, L"debug", L"verbose", 1) != 0;
@@ -229,6 +275,7 @@ void loadSettings() {
 // is on screen. The device is opened shared, so the game and other plugins keep reading it.
 struct Pad {
     bool left = false, right = false, up = false, down = false;
+    float lx = 0, ly = 0;  // vodkafix: the left stick, -1..1, right and up positive
     bool l3 = false, l1 = false, r1 = false, create = false;
 };
 
@@ -239,6 +286,7 @@ bool g_pending;
 ULONGLONG g_nextOpen;
 bool g_dsValid;
 BYTE g_dsHat = 8, g_dsBtn = 0;
+BYTE g_dsLX = 128, g_dsLY = 128;  // vodkafix: the left stick
 
 bool isDualSense(HANDLE h) {
     HIDD_ATTRIBUTES a{sizeof(a)};
@@ -329,6 +377,9 @@ void hidPoll() {
         if (b >= 1) {
             g_dsBtn = g_report[b];
             g_dsHat = g_report[b - 1] & 0x0F;
+            int sx = b == 6 ? 1 : b - 8;  // the left stick's X byte (Y follows)
+            g_dsLX = g_report[sx];
+            g_dsLY = g_report[sx + 1];
             g_dsValid = true;
         }
     }
@@ -347,6 +398,8 @@ Pad readPad() {
         p.r1 = (g_dsBtn & 0x02) != 0;
         p.create = (g_dsBtn & 0x10) != 0;
         p.l3 = (g_dsBtn & 0x40) != 0;
+        p.lx = (static_cast<int>(g_dsLX) - 128) / 127.0f;
+        p.ly = (128 - static_cast<int>(g_dsLY)) / 127.0f;
     }
     // XInput: asking an empty slot is slow, so the empty ones are asked again only twice a second.
     static ULONGLONG nextFull;
@@ -368,6 +421,11 @@ Pad readPad() {
         p.l1 = p.l1 || (b & XINPUT_GAMEPAD_LEFT_SHOULDER);
         p.r1 = p.r1 || (b & XINPUT_GAMEPAD_RIGHT_SHOULDER);
         p.create = p.create || (b & XINPUT_GAMEPAD_BACK);
+        float x = s.Gamepad.sThumbLX / 32767.0f, y = s.Gamepad.sThumbLY / 32767.0f;
+        if (std::hypot(x, y) > std::hypot(p.lx, p.ly)) {
+            p.lx = x;
+            p.ly = y;
+        }
     }
     return p;
 }
@@ -1864,6 +1922,629 @@ struct RulesState {
 };
 RulesState g_rl;
 
+// ---- vodkafix: 8-ball group indicator, rail rule, ball in hand anywhere -------------------------------------
+// In 8-ball games the plugin already reads both players' groups and the game's rule flags at every hit
+// (trap.hpp rulesAtHit). From that player object the tick reads them again: your group is shown when it is given
+// out (and on demand), and the game's flags tell whose foul a shot was.
+uint64_t g_eightSelf = 0;        // a player object of the 8-ball game in progress (from its last hit)
+int32_t g_eightGroup = nb::take::kOpen;
+ULONGLONG g_eightNextRead = 0;
+bool g_eightKeyDown = false;
+int g_eightYou = 0;        // the board: your group (board::kSolids / kStripes), kept once you are on the 8
+bool g_eightYouOn8 = false, g_eightOppOn8 = false;
+int g_eightShooter = -1;   // 0 you, 1 the opponent (from the game's view)
+
+struct EightShot {
+    bool armed = false;      // a shot of this game is being followed
+    bool isBreak = false;    // all fifteen object balls were on the table before it
+    bool nearRest = false;   // latched: the balls are about to stop
+    bool wrote = false;      // we set bit 5 for "no rail after contact"
+    bool oppFoul = false;    // the game ruled (or is ruling) a foul by the opponent: ball in hand for you
+    bool checked = false;    // after our foul write: did the game pass the turn?
+    int32_t group = 0;       // the shooter's group when the shot was hit
+    int cleared = 0;         // times we took back the game's foul for potting the other group
+    ULONGLONG nextFoulLook = 0;
+    ULONGLONG endMs = 0;
+    int side = -1;           // 0 you, 1 the opponent
+    ULONGLONG hitMs = 0;
+};
+EightShot g_e8;
+
+// Ball in hand anywhere (both games): after the opponent's foul, once your cue is up, the D-pad (or numpad 8/4/6/2)
+// moves the cue ball anywhere on the bed, clear of the other balls, with the game's own MISC::_SET_POOL_BALL_POSITION.
+struct BallInHand {
+    bool armed = false, told = false, placed = false, inputSeen = false, stuckLogged = false;
+    ULONGLONG armedMs = 0, cueDownMs = 0;
+    bool test = false;          // armed by the test key (H again drops it)
+    ULONGLONG gameMoveMs = 0;   // the last time the game itself moved the cue ball (its own "move cue ball" mode)
+    nb::XY seen{};              // where the cue ball was last tick
+    bool haveSeen = false;
+    ULONGLONG lastMs = 0, putAt = 0;
+    nb::XY target{};
+    int fixes = 0;
+};
+BallInHand g_bih;
+bool g_pmOpen = false;  // vodkafix.5: the settings menu is open (its keys are not ball-in-hand moves)
+int g_boardShooter9 = -1;  // the board: whose shot in 9-ball
+void walkReset();
+
+// ---- vodkafix.8: the aim lines ----------------------------------------------------------------------------
+// The game's predicted paths are not the pool script's: the engine's trajectory component (function 0x336D610 of
+// build 1.0.2.1) asks the pool simulation for two point lists each frame and draws them. 0x390A440 builds the cue
+// ball's line: the cue ball, a midpoint, the contact (the ghost ball) and, when a ball is hit, a 4th point where the
+// cue ball goes after the contact ("mov ebp, 4" at 0x390B16B; 3 = the line ends at the contact, banks kept). Then
+// 0x390A1E0 builds the object ball's line from the hit ball (called at 0x336D9CC; "xor eax, eax" in its place = no
+// points, no line). Each patch is 5 bytes of the game's code, checked against the original before it is written,
+// switched live and put back when the plugin unloads.
+struct CodePatch {
+    uint32_t rva;
+    uint8_t orig[5], mod[5];
+    const char* what;
+    bool on, bad;
+};
+CodePatch g_cpObj{0x336D9CC, {0xE8, 0x0F, 0xC8, 0x59, 0x00}, {0x31, 0xC0, 0x0F, 0x1F, 0x00}, "the object ball's line", false, false};
+CodePatch g_cpCue{0x390B16B, {0xBD, 0x04, 0x00, 0x00, 0x00}, {0xBD, 0x03, 0x00, 0x00, 0x00}, "the cue ball's line after contact", false, false};
+
+void codePatch(CodePatch& p, bool want) {
+    if (p.bad || want == p.on || !g_base) return;
+    uint8_t* at = reinterpret_cast<uint8_t*>(g_base + p.rva);
+    uint8_t cur[5];
+    if (!rd(reinterpret_cast<uintptr_t>(at), cur, 5)) return;
+    const uint8_t* from = want ? p.orig : p.mod;
+    const uint8_t* to = want ? p.mod : p.orig;
+    if (memcmp(cur, from, 5) != 0) {
+        p.bad = true;
+        logf("aim lines: the game's code at +0x%X is not as expected (%02X %02X %02X %02X %02X): %s stays as the game draws it", p.rva, cur[0], cur[1],
+             cur[2], cur[3], cur[4], p.what);
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        p.bad = true;
+        logf("aim lines: the game's code could not be made writable (%lu): %s stays", GetLastError(), p.what);
+        return;
+    }
+    memcpy(at, to, 5);
+    DWORD tmp;
+    VirtualProtect(at, 5, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), at, 5);
+    p.on = want;
+    logf("aim lines: %s %s", p.what, want ? "hidden" : "shown again");
+}
+
+// vodkafix.8: the lit ball. 0x390A440 also picks the ball the aim reaches (its contact, the ghost ball, the object
+// ball's line and the light all follow from it): it searches the straight line from the cue ball towards the end of
+// the predicted path, so after a bank it can pick a ball the cue ball never meets first (the 7 behind the 14). At
+// 0x390AD87 it stores that ball's id (r14d). The 8 bytes there ("mov rax, [rsp+0x2F8]") become a jump to a few bytes
+// of the plugin's: if r14d is not the ball the plugin worked out (straight from the cue ball along the aim, the first
+// ball met; written every tick) it becomes -1 (no ball: nothing lit, no contact, no object line), then the moved
+// instruction and back. Only while a pool game is followed; the original bytes go back after.
+struct Cave {
+    uint8_t* mem = nullptr;
+    volatile LONG* allowed = nullptr;  // the ball id the plugin allows (-2: none)
+    volatile LONG* runs = nullptr;     // vodkafix.9: times the game went through the site
+    volatile LONG* blocks = nullptr;   // times it picked a ball the plugin did not allow
+    volatile LONG* seen = nullptr;     // the last ball id the game picked there
+    bool on = false, bad = false;
+};
+Cave g_cave;
+constexpr uint32_t kCaveSite = 0x390AD87;
+const uint8_t kCaveOrig[8] = {0x48, 0x8B, 0x84, 0x24, 0xF8, 0x02, 0x00, 0x00};
+
+bool caveBuild() {
+    if (g_cave.mem) return true;
+    uintptr_t site = g_base + kCaveSite;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t gran = si.dwAllocationGranularity;
+    for (uintptr_t d = 0x10000000; d < 0x70000000 && !g_cave.mem; d += gran * 16) {  // within +-2 GB of the site
+        for (int sign = -1; sign <= 1 && !g_cave.mem; sign += 2) {
+            uintptr_t want = (sign < 0 ? site - d : site + d) & ~(gran - 1);
+            g_cave.mem = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(want), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        }
+    }
+    if (!g_cave.mem) return false;
+    uint8_t* a = g_cave.mem;
+    g_cave.allowed = reinterpret_cast<volatile LONG*>(a + 0x80);
+    g_cave.runs = reinterpret_cast<volatile LONG*>(a + 0x84);
+    g_cave.blocks = reinterpret_cast<volatile LONG*>(a + 0x88);
+    g_cave.seen = reinterpret_cast<volatile LONG*>(a + 0x8C);
+    *g_cave.allowed = -2;
+    int k = 0;
+    auto rel32 = [](uintptr_t from, uintptr_t to) { return static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)); };
+    auto ripTo = [&](volatile LONG* to) {
+        int32_t d = rel32(reinterpret_cast<uintptr_t>(a + k + 4), reinterpret_cast<uintptr_t>(to));
+        memcpy(a + k, &d, 4), k += 4;
+    };
+    a[k++] = 0x44, a[k++] = 0x89, a[k++] = 0x35, ripTo(g_cave.seen);  // mov [rip+seen], r14d
+    a[k++] = 0xF0, a[k++] = 0xFF, a[k++] = 0x05, ripTo(g_cave.runs);  // lock inc dword [rip+runs]
+    a[k++] = 0x44, a[k++] = 0x3B, a[k++] = 0x35, ripTo(g_cave.allowed);  // cmp r14d, [rip+allowed]
+    a[k++] = 0x74, a[k++] = 0x0D;  // je +13
+    a[k++] = 0xF0, a[k++] = 0xFF, a[k++] = 0x05, ripTo(g_cave.blocks);  // lock inc dword [rip+blocks]
+    a[k++] = 0x41, a[k++] = 0xBE, a[k++] = 0xFF, a[k++] = 0xFF, a[k++] = 0xFF, a[k++] = 0xFF;  // mov r14d, -1
+    int32_t r;
+    memcpy(a + k, kCaveOrig, 8), k += 8;                                                    // mov rax, [rsp+0x2F8]
+    a[k++] = 0xE9;                                                                           // jmp site+8
+    r = rel32(reinterpret_cast<uintptr_t>(a + k + 4), site + 8);
+    memcpy(a + k, &r, 4), k += 4;
+    FlushInstructionCache(GetCurrentProcess(), a, k);
+    return true;
+}
+
+void caveSet(bool want) {
+    if (g_cave.bad || want == g_cave.on || !g_base) return;
+    uint8_t* at = reinterpret_cast<uint8_t*>(g_base + kCaveSite);
+    uint8_t cur[8];
+    if (!rd(reinterpret_cast<uintptr_t>(at), cur, 8)) return;
+    uint8_t patch[8];
+    if (want) {
+        if (memcmp(cur, kCaveOrig, 8) != 0) {
+            g_cave.bad = true;
+            logf("aim lines: the game's code at +0x%X is not as expected: the lit ball stays the game's", kCaveSite);
+            return;
+        }
+        if (!caveBuild()) {
+            g_cave.bad = true;
+            logf("aim lines: no memory near the game's code for the lit-ball check: the lit ball stays the game's");
+            return;
+        }
+        patch[0] = 0xE9;
+        int32_t r = static_cast<int32_t>(reinterpret_cast<intptr_t>(g_cave.mem) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(at) + 5));
+        memcpy(patch + 1, &r, 4);
+        patch[5] = patch[6] = patch[7] = 0x90;
+    } else {
+        if (cur[0] != 0xE9) return;
+        memcpy(patch, kCaveOrig, 8);
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        g_cave.bad = true;
+        return;
+    }
+    memcpy(at, patch, 8);
+    DWORD tmp;
+    VirtualProtect(at, 8, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), at, 8);
+    g_cave.on = want;
+    logf("aim lines: %s", want ? "a ball is lit only when the cue ball meets it first, straight (no bank)" : "the lit ball is the game's again");
+}
+
+// Each tick of a followed game: the ball the cue ball meets first, straight along the aim (the plugin's own geometry).
+void caveTick(const Snap& s) {
+    bool want = g_xDirectHighlight && g_sim.ptr;
+    caveSet(want);
+    if (!g_cave.on || !g_cave.allowed) return;
+    LONG allow = -2;
+    if (!g_inShot && s.b[0].on) {
+        nb::XY balls[nb::kBalls];
+        bool on[nb::kBalls];
+        for (int i = 0; i < nb::kBalls; i++) {
+            balls[i] = nb::XY{s.b[i].x, s.b[i].y};
+            on[i] = s.b[i].on;
+        }
+        int slot = nb::firstContact(balls, on, s.heading);
+        int32_t id = -1;
+        if (slot > 0 && rd(g_sim.ptr + 0x700 + static_cast<uintptr_t>(slot) * 0x80 + 0x60, &id, 4)) allow = id;
+    }
+    InterlockedExchange(g_cave.allowed, allow);
+    static ULONGLONG lastLog = 0;
+    static LONG lastRuns = 0;
+    static int logs = 0;
+    ULONGLONG now = GetTickCount64();
+    if (logs < 80 && now - lastLog > 3000 && !g_inShot) {
+        LONG runs = *g_cave.runs;
+        if (runs != lastRuns) {
+            lastLog = now;
+            logs++;
+            logf("aim lines: research: the lit-ball spot ran %ld times (blocked %ld), the game's ball id %ld, ours %ld, heading %.2f", runs - lastRuns,
+                 static_cast<long>(InterlockedExchange(g_cave.blocks, 0)), static_cast<long>(*g_cave.seen), static_cast<long>(allow), s.heading);
+            lastRuns = runs;
+        }
+    }
+}
+
+// ---- vodkafix.8: watch the computer's shots ------------------------------------------------------------------
+// On the computer's turn the pool game cuts to a close-up of the opponent's face. With watch_computer on, the plugin
+// shows its own camera instead: up on a long side of the table (the side away from the cue ball, so the shooter is
+// not in the way), looking down at the middle of the bed, from the computer's aim until its balls stop. When the
+// player's cue comes up, or the overhead view is on, the game's camera is back.
+int g_watchCam = 0;
+bool g_watchOn = false;
+int g_watchFights = 0;
+ULONGLONG g_watchFightFrom = 0;
+
+void watchStop(const char* why) {
+    if (!g_watchOn && !g_watchCam) return;
+    vise::game::Camera cams(g_inv);
+    if (g_watchCam) {
+        if (g_inv.try_call<bool>(N::CAMERA::DOES_CAM_EXIST, g_watchCam).value_or(false)) {
+            cams.set_active(g_watchCam, false);
+            cams.render_script_cams(false, false, 0, true, false, 0);
+            cams.destroy_cam(g_watchCam, false);
+        }
+    }
+    g_watchCam = 0;
+    g_watchOn = false;
+    logf("watch: the game's camera is back (%s)", why);
+}
+
+void watchTick(const Snap& s, ULONGLONG now) {
+    // whose turn: the game's own shooter (its player objects), not "no cue up yet" (also true for a moment when the
+    // turn stays yours); during a shot, whoever hit it
+    bool cpuTurn = false;
+    if ((g_phase == kWatch8 || g_phase == kPlay9) && !s.cue) {
+        if (g_inShot) cpuTurn = !g_byPlayer;
+        else {
+            uint64_t self = g_phase == kWatch8 ? g_eightSelf : g_rl.self;
+            nb::take::View v;
+            char why[160];
+            if (self && nb::take::readView([](uint64_t a, void* out, size_t n) { return rd(static_cast<uintptr_t>(a), out, n); }, self, v, why,
+                                           sizeof(why)) == nullptr)
+                cpuTurn = v.shooterSide() == 1 && !g_cueSeen;
+        }
+    }
+    bool want = g_xWatchCpu && cpuTurn && g_shots >= 1 && !poolplus::camera::overheadOn() && !g_pmOpen;
+    if (!want) {
+        if (g_watchOn) watchStop(!g_xWatchCpu ? "turned off" : poolplus::camera::overheadOn() ? "the overhead view" : "your turn");
+        return;
+    }
+    vise::game::Camera cams(g_inv);
+    if (!g_watchOn) {
+        // the table in the world: origin mid-bed, right across, fwd along, up
+        float side = s.b[0].on && s.b[0].x > 0 ? -1.0f : 1.0f;  // the long side away from the cue ball
+        float back = 2.1f, high = 1.7f;
+        // a wall or a pillar on that side: the clearer side, closer in if need be
+        {
+            vise::game::World world(g_inv);
+            auto me = g_inv.try_call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+            Vec3 c{s.origin[0] + s.up[0] * 1.0f, s.origin[1] + s.up[1] * 1.0f, s.origin[2] + s.up[2] * 1.0f};
+            auto room = [&](float sd) {
+                Vec3 to{c.x + s.right[0] * sd * back + s.up[0] * (high - 1.0f), c.y + s.right[1] * sd * back + s.up[1] * (high - 1.0f),
+                        c.z + s.right[2] * sd * back + s.up[2] * (high - 1.0f)};
+                auto h = world.raycast(c, to, -1, me.value_or(NativeHandle{}), 7);
+                if (!h || !h->hit) return back;
+                float d = std::sqrt((h->coords.x - c.x) * (h->coords.x - c.x) + (h->coords.y - c.y) * (h->coords.y - c.y) +
+                                    (h->coords.z - c.z) * (h->coords.z - c.z));
+                return d - 0.3f;
+            };
+            float a = room(side), b = room(-side);
+            if (b > a + 0.3f) {
+                side = -side;
+                a = b;
+            }
+            back = std::clamp(a, 1.0f, back);
+        }
+        Vec3 pos{s.origin[0] + s.right[0] * side * back + s.up[0] * high, s.origin[1] + s.right[1] * side * back + s.up[1] * high,
+                 s.origin[2] + s.right[2] * side * back + s.up[2] * high};
+        float dx = s.origin[0] - pos.x, dy = s.origin[1] - pos.y, dz = s.origin[2] - pos.z;
+        float yaw = std::atan2(-dx, dy), pitch = std::atan2(dz, std::hypot(dx, dy));
+        g_watchCam = cams.create_camera(vise::game::joaat32("DEFAULT_SCRIPTED_CAMERA"), false);
+        if (!g_inv.try_call<bool>(N::CAMERA::DOES_CAM_EXIST, g_watchCam).value_or(false)) {
+            g_watchCam = 0;
+            return;
+        }
+        cams.set_coord(g_watchCam, pos, true);
+        cams.set_rot(g_watchCam, Vec3{pitch, 0.0f, yaw}, 2, true);
+        cams.set_fov(g_watchCam, 55.0f);
+        cams.set_active(g_watchCam, true);
+        cams.render_script_cams(true, false, 0, true, false, 0);
+        g_watchOn = true;
+        g_watchFights = 0;
+        logf("watch: the computer's turn: a wide view of the table (from the %s side)", side > 0 ? "+x" : "-x");
+        return;
+    }
+    // the game cuts to its close-up: ours back in front (and give up if it takes the view back nearly every frame)
+    if (!g_inv.try_call<bool>(N::CAMERA::IS_CAM_RENDERING, g_watchCam).value_or(true)) {
+        if (now - g_watchFightFrom > 2000) {
+            g_watchFightFrom = now;
+            g_watchFights = 0;
+        }
+        if (++g_watchFights > 45) {
+            watchStop("the game takes its camera back every frame here");
+            g_xWatchCpu = false;  // for this session
+            return;
+        }
+        cams.set_active(g_watchCam, true);
+        cams.render_script_cams(true, false, 0, true, false, 0);
+    }
+}
+
+void aimLinesTick() {
+    codePatch(g_cpObj, g_xHideObjPath);
+    codePatch(g_cpCue, g_xHideCuePath);
+}
+
+// ---- vodkafix.7: ball in hand anywhere, the game's own way -------------------------------------------------
+// The game's "move cue ball" mode (A on the cue ball, the stick moves it, A places it) is script function 0x16B61A
+// of the pool program. Each step it works out the new spot, asks _IS_POINT_IN_SCRIPT_AREA (the area behind the head
+// string) and checks the gap to the nearest ball; both answers meet at one conditional jump (code+0x16BEE7) that
+// skips the three _SET_POOL_BALL_POSITION calls when the spot is refused. With the jump's target moved to the next
+// instruction (4 operand bytes; the bytes are checked first) every spot is taken. The plugin then does the two
+// checks the game no longer makes: the ball stays on the cloth, and off the other balls. Not on the break (the
+// kitchen stays for the break). The original bytes go back at every hit and when the game ends.
+// In the overhead view the stick moves the ball by the screen (up = up) instead of by your character's facing.
+// vodkafix.8: that was the wrong function (0x16B61A is not the player's placing; its patch let the cue ball onto
+// other balls and moved no head string). The player's "move cue ball" is 0x1EEEA2: each step it reads the cue ball's
+// position, asks _IS_POINT_IN_SCRIPT_AREA (the box behind the head string the script attaches to the table at
+// 0x1EF388) and, when the ball is outside, snaps it to _GET_CLOSEST_POINT_IN_SCRIPT_AREA before
+// _SET_POOL_BALL_POSITION. A 1-byte JUMP at the snap block's first instruction (0x1EFB72) to the position call
+// (0x1EFBC5) leaves the ball where the stick put it. The game's own spacing from the other balls is untouched.
+constexpr uint32_t kPlaceAt = 0x1EFB72;
+const uint8_t kPlaceSig[17] = {0x3c, 0x25, 0x11, 0x1f, 0xcd, 0xe5, 0x2f, 0x82, 0x99, 0xee, 0xb5, 0xd7, 0x32, 0xa1, 0x7a, 0x08, 0x38};  // code+0x1EFB64
+const uint8_t kPlaceOrig[3] = {0x7a, 0x08, 0x38};  // op002 + the first bytes of the snap block
+const uint8_t kPlaceNew[3] = {0x69, 0x19, 0x70};   // JUMP -> 0x1EFBC5
+struct Place {
+    bool patched = false, bad = false;
+    uint64_t at = 0;  // the operand's address while patched
+    nb::XY good{}, last{};
+    bool haveGood = false, haveLast = false;
+    ULONGLONG placingUntil = 0, lastMs = 0;
+    bool told = false;
+    int lastOn = -1;          // vodkafix.9: research, the cue ball's "on the bed" byte while placing
+    int logged = 0;
+    ULONGLONG logMs = 0;
+};
+Place g_place;
+
+bool placeWrite(uint64_t at, const uint8_t* bytes) {
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(at), 3, PAGE_EXECUTE_READWRITE, &old)) return false;
+    bool ok = true;
+    __try {
+        memcpy(reinterpret_cast<void*>(at), bytes, 3);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DWORD tmp;
+    VirtualProtect(reinterpret_cast<void*>(at), 3, old, &tmp);
+    return ok;
+}
+
+void placePatch(bool want, const char* why) {
+    if (want == g_place.patched || g_place.bad) return;
+    if (!want) {
+        uint8_t cur[3];
+        if (rd(g_place.at, cur, 3) && memcmp(cur, kPlaceNew, 3) == 0) placeWrite(g_place.at, kPlaceOrig);
+        g_place.patched = false;
+        logf("ball in hand: the head string is back (%s)", why);
+        return;
+    }
+    uint64_t code = g_rl.code;
+    static bool toldNoCode = false;
+    if (!code || trap::rulesCode(code) >= 0) {  // only on the pool program this build knows
+        if (!toldNoCode) logf("ball in hand: anywhere waits: the pool script's code is not known yet (code 0x%llX)", static_cast<unsigned long long>(code));
+        toldNoCode = true;
+        return;
+    }
+    uint8_t sig[17];
+    if (!rd(code + kPlaceAt - 14, sig, sizeof(sig)) || memcmp(sig, kPlaceSig, sizeof(sig)) != 0) {
+        g_place.bad = true;
+        logf("ball in hand: the bytes at code+0x%X are not the expected ones: anywhere stays off this session", kPlaceAt);
+        return;
+    }
+    g_place.at = code + kPlaceAt;
+    if (!placeWrite(g_place.at, kPlaceNew)) {
+        g_place.bad = true;
+        logf("ball in hand: the script could not be changed (protect/write failed): anywhere stays off this session");
+        return;
+    }
+    g_place.patched = true;
+    logf("ball in hand: the head string snap is off: the whole table is open to the game's own \"move cue ball\" (%s)", why);
+}
+
+void placeReset() {
+    placePatch(false, "the game ended");
+    bool bad = g_place.bad;
+    g_place = Place{};
+    g_place.bad = bad;
+}
+
+void placeTick(const Snap& s, ShotEvent ev, ULONGLONG now) {
+    if (ev == kStarted) {
+        placePatch(false, "a shot");
+        g_place.haveGood = g_place.haveLast = false;
+        g_place.lastOn = -1;
+        return;
+    }
+    bool want = g_xBih && !g_inShot && g_shots >= 1;  // vodkafix.8: not off for a moment when the ball is pushed into a rail
+    placePatch(want, "after the break, between shots");
+    if (!g_place.patched || g_inShot) return;
+    // vodkafix.9: the vodkafix.8 log never saw the game's "move cue ball" move it: while it is held, its "on the bed"
+    // byte is likely 0. A cue ball at bed height near the table is followed all the same; one in a pocket (z -0.15) is not.
+    const Ball& cb = s.b[0];
+    bool cueHere = cb.on || (cb.z > -0.08f && cb.z < 0.3f && std::fabs(cb.x) < 0.9f && std::fabs(cb.y) < 1.5f);
+    if (g_place.logged < 60 && ((cb.on ? 1 : 0) != g_place.lastOn || (cueHere && now - g_place.logMs > 1000 && g_place.haveLast &&
+                                                                       std::hypot(cb.x - g_place.last.x, cb.y - g_place.last.y) > 0.002f))) {
+        g_place.logged++;
+        g_place.logMs = now;
+        logf("ball in hand: research: cue ball on %d, at (%+.3f,%+.3f,%+.3f), overhead %d", cb.on ? 1 : 0, cb.x, cb.y, cb.z,
+             poolplus::board::g_overhead ? 1 : 0);
+    }
+    g_place.lastOn = cb.on ? 1 : 0;
+    if (!cueHere) return;
+    nb::XY cur{s.b[0].x, s.b[0].y};
+    nb::XY others[nb::kBalls];
+    int m = 0;
+    for (int i = 1; i < nb::kBalls; i++)
+        if (s.b[i].on) others[m++] = nb::XY{s.b[i].x, s.b[i].y};
+    float step = g_place.haveLast ? std::hypot(cur.x - g_place.last.x, cur.y - g_place.last.y) : 0.0f;
+    if (step > 0.0005f && step < 0.08f) {  // a small move with no shot: the game's own "move cue ball" at work
+        if (now > g_place.placingUntil) logf("ball in hand: the game's \"move cue ball\" is moving it");
+        g_place.placingUntil = now + 400;
+    }
+    bool placing = now < g_place.placingUntil;
+    float dt = g_place.lastMs ? std::min(0.05f, (now - g_place.lastMs) / 1000.0f) : 0.0f;
+    g_place.lastMs = now;
+    // vodkafix.8: the cushion lines as balls really rest against them in this game (logged rests reach |x| 0.587 and
+    // |y| 1.204; the plugin's 9-ball limits, 0.570 / 1.185, refused the game's own spot behind the head string)
+    constexpr float kMaxX = 0.588f, kMaxY = 1.210f;
+    auto onCloth = [&](nb::XY p) { return std::fabs(p.x) <= kMaxX && std::fabs(p.y) <= kMaxY; };
+    auto valid = [&](nb::XY p) { return onCloth(p) && nb::cueSpotFree(others, m, p); };
+    // the nearest good spot to p: on the cloth, clear of the balls
+    auto nearestValid = [&](nb::XY p, nb::XY& out) {
+        nb::XY c{std::clamp(p.x, -kMaxX, kMaxX), std::clamp(p.y, -kMaxY, kMaxY)};
+        if (valid(c)) {
+            out = c;
+            return true;
+        }
+        for (float r = 0.005f; r <= 0.40f; r += 0.005f)
+            for (int k = 0; k < 36; k++) {
+                float a = k * 0.174533f;
+                nb::XY q{std::clamp(c.x + r * std::cos(a), -kMaxX, kMaxX), std::clamp(c.y + r * std::sin(a), -kMaxY, kMaxY)};
+                if (valid(q)) {
+                    out = q;
+                    return true;
+                }
+            }
+        return false;
+    };
+    // The overhead view: the stick by the screen. The game moved it by your facing this tick; that is replaced.
+    if (placing && poolplus::board::g_overhead && dt > 0 && !g_pmOpen) {
+        Pad p = readPad();
+        float mag = std::hypot(p.lx, p.ly);
+        if (mag > 0.25f) {
+            auto rot = g_inv.try_call<vise::Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_ROT, int32_t{2});
+            float rl = std::hypot(s.right[0], s.right[1]), fl = std::hypot(s.fwd[0], s.fwd[1]);
+            if (rot.has_value() && rl > 1e-4f && fl > 1e-4f) {
+                float k = std::min(1.0f, (mag - 0.25f) / 0.75f) / mag;
+                float sx = p.lx * k, sy = p.ly * k, yaw = rot->z;
+                float wx = (std::cos(yaw) * sx - std::sin(yaw) * sy) * g_xBihSpeed * dt;
+                float wy = (std::sin(yaw) * sx + std::cos(yaw) * sy) * g_xBihSpeed * dt;
+                float tdx = (wx * s.right[0] + wy * s.right[1]) / (rl * rl), tdy = (wx * s.fwd[0] + wy * s.fwd[1]) / (fl * fl);
+                nb::XY from = g_place.haveGood ? g_place.good : cur;
+                nb::XY to = from;
+                if (!nearestValid(nb::XY{from.x + tdx, from.y + tdy}, to)) to = from;  // slides along a cushion or a ball
+                float px, py;
+                toWorld(s, to.x, to.y, px, py);
+                if (nativeSetBall(g_sim.id, 0, px, py)) {
+                    if (!g_place.told) logf("ball in hand: the overhead view moves it by the screen");
+                    g_place.told = true;
+                    g_place.good = g_place.last = to;
+                    g_place.haveGood = g_place.haveLast = true;
+                    return;
+                }
+            }
+        }
+    }
+    // Every tick (the game no longer refuses a spot): off the cloth or onto a ball goes back to the last good spot, or
+    // to the nearest good one if there is none yet.
+    // Only while the game's "move cue ball" is at work and for 1.5 s after (A places it): a ball that came to rest
+    // against another after a shot is the game's and is left alone.
+    // vodkafix.9: and at any time between shots when it is plainly wrong (past the cushion line, or well into another
+    // ball): with the head-string snap off, nothing of the game's keeps it on the bed in the overhead view.
+    auto plainlyWrong = [&](nb::XY p) {
+        if (std::fabs(p.x) > kMaxX + 0.004f || std::fabs(p.y) > kMaxY + 0.004f) return true;
+        for (int i = 0; i < m; i++)
+            if (std::hypot(others[i].x - p.x, others[i].y - p.y) < nb::kBallD * 0.85f) return true;
+        return false;
+    };
+    bool inWindow = g_place.placingUntil && now < g_place.placingUntil + 1500;
+    if ((!valid(cur) && inWindow) || plainlyWrong(cur)) {
+        // vodkafix.8: the nearest good spot to where it was pushed (it stops against the cushion or the ball, and slides
+        // along it), not the last good spot (that could be 30 cm back: the ball jumped)
+        nb::XY to;
+        bool have = nearestValid(cur, to);
+        if (!have && g_place.haveGood && valid(g_place.good)) {
+            to = g_place.good;
+            have = true;
+        }
+        if (have) {
+            float px, py;
+            toWorld(s, to.x, to.y, px, py);
+            if (nativeSetBall(g_sim.id, 0, px, py)) {
+                static ULONGLONG told = 0;
+                if (now - told > 3000) {
+                    told = now;
+                    logf("ball in hand: (%+.3f,%+.3f) is %s: back to (%+.3f,%+.3f)", cur.x, cur.y, onCloth(cur) ? "on another ball" : "off the cloth", to.x,
+                         to.y);
+                }
+                g_place.good = g_place.last = to;
+                g_place.haveGood = g_place.haveLast = true;
+                return;
+            }
+        }
+    }
+    if (valid(cur)) {
+        g_place.good = cur;
+        g_place.haveGood = true;
+    }
+    g_place.last = cur;
+    g_place.haveLast = true;
+}
+
+// ---- vodkafix.6: the aim guide hunt (an experiment, from the menu) -------------------------------------------
+// The game's aim lines (where the object ball goes, where the cue ball goes) have no native to turn them off. They
+// are drawn by the engine while the pool simulation aims; the flags that drive them are likely in the sim's last
+// bytes, next to "aiming enabled" (+0xBD0DC, set by MISC::_SET_POOL_AIMING_ENABLED). The menu picks one of those
+// bytes and holds it at 0 or 1 every tick; you watch which lines go. Not the hit-pending or cue-active bytes
+// (+0xBD0DD, +0xBD0DE): those start shots. Each change is logged with the byte's own value.
+const uint32_t kGuideCand[] = {0xBD0DC, 0xBD0DF, 0xBD0D0, 0xBD0D1, 0xBD0D2, 0xBD0D3, 0xBD0D4, 0xBD0D5, 0xBD0D6, 0xBD0D7,
+                               0xBD0D8, 0xBD0D9, 0xBD0DA, 0xBD0DB, 0xBD0E0, 0xBD0E1, 0xBD0E2, 0xBD0E3, 0xBD0E4, 0xBD0E5,
+                               0xBD0E6, 0xBD0E7, 0xBD0E8, 0xBD0E9, 0xBD0EA, 0xBD0EB, 0xBD0EC, 0xBD0ED, 0xBD0EE, 0xBD0EF};
+constexpr int kGuideN = static_cast<int>(sizeof(kGuideCand) / sizeof(kGuideCand[0]));
+int g_ghSel = 0;     // which byte
+int g_ghForce = -1;  // -1 the game's own, 0 or 1 held
+bool g_ghDumped = false;
+
+int ghRead(int sel) {
+    uint8_t b = 0;
+    if (!g_sim.ptr || !rd(g_sim.ptr + kGuideCand[sel], &b, 1)) return -1;
+    return b;
+}
+
+void ghTick() {
+    if (!g_sim.ptr) return;
+    if (!g_ghDumped) {  // once a game: the sim's last 0x60 bytes, for the notes
+        g_ghDumped = true;
+        uint8_t t[0x60];
+        if (rd(g_sim.ptr + 0xBD090, t, sizeof(t))) {
+            char line[0x60 * 3 + 1];
+            for (int i = 0; i < 0x60; i++) sprintf_s(line + i * 3, 4, "%02X ", t[i]);
+            logf("guide hunt: sim +0xBD090..+0xBD0EF: %s", line);
+        }
+    }
+    if (g_ghForce < 0) return;
+    int cur = ghRead(g_ghSel);
+    if (cur < 0 || cur == g_ghForce) return;
+    trap::rulesPut(g_sim.ptr + kGuideCand[g_ghSel], 1, static_cast<uint32_t>(cur), static_cast<uint32_t>(g_ghForce));
+}
+
+
+const char* eightGroupLine(int32_t g) {
+    return g == nb::take::kSolids ? "You are SOLIDS (1-7)." : g == nb::take::kStripes ? "You are STRIPES (9-15)."
+         : g == nb::take::kOnThe8 ? "Your group is cleared: you are on the 8." : "Open table: no groups yet.";
+}
+
+void eightGroupSeen(int32_t g) {
+    if (g == g_eightGroup) return;
+    int32_t was = g_eightGroup;
+    g_eightGroup = g;
+    logf("8-ball: your group %s -> %s", nb::take::groupName(was), nb::take::groupName(g));
+    if (g_xGroup && g != nb::take::kOpen && !poolplus::board::showing()) hint("8-BALL", eightGroupLine(g), 4.0f);
+}
+
+void eightReset() {
+    g_eightYou = 0;
+    g_eightYouOn8 = g_eightOppOn8 = false;
+    g_eightShooter = -1;
+    g_eightSelf = 0;
+    g_eightGroup = nb::take::kOpen;
+    g_eightKeyDown = false;
+    g_e8 = EightShot{};
+}
+
+void bihReset() {
+    if (g_bih.armed && !g_mayChoose) hidClose();
+    g_bih = BallInHand{};
+}
+
+void bihArm(const char* why) {
+    if (!g_xBih || g_bih.armed) return;
+    g_bih = BallInHand{};
+    g_bih.armed = true;
+    logf("ball in hand: yours (%s): the game's own \"move cue ball\" places it anywhere on the table", why);
+}
+
 bool rulesActive() { return g_rulesWanted && g_rl.seen && !g_rl.off; }
 
 void rulesReset() {
@@ -1920,6 +2601,8 @@ void rulesDrainHits() {
                 continue;
             }
             const nb::take::View& v = r.v;
+            g_eightSelf = r.self;  // vodkafix: 8-ball group indicator
+            eightGroupSeen(v.group[0]);
             if (!g_rl.eightLogged || r.nWrites) {
                 logf("rules: 8-ball game: at the hit: flags 0x%08X (bit 29 %d), game over %u, winner %d; the ball 8 group %s; this session's ball 8 "
                      "write %s",
@@ -1932,8 +2615,10 @@ void rulesDrainHits() {
                 const nb::take::Write& w = r.writes[k];
                 logf("rules: 8-ball game: at the hit: write %s: [0x%llX] %08X -> %08X: %s (the cell held %08X)", w.what,
                      static_cast<unsigned long long>(w.addr), w.was, w.now, r.done[k] ? "done" : "NOT done", r.found[k]);
-                if (r.done[k] || r.found[k] == static_cast<uint32_t>(nb::take::kOnThe8)) trap::g_rules8Group = 0;
+                bool restore8 = w.was == static_cast<uint32_t>(nb::take::kSolids) && w.now == static_cast<uint32_t>(nb::take::kOnThe8);  // vodkafix: not the open-table writes
+                if (restore8 && (r.done[k] || r.found[k] == static_cast<uint32_t>(nb::take::kOnThe8))) trap::g_rules8Group = 0;
             }
+            if (r.ok && r.code) g_rl.code = r.code;  // vodkafix.8: the code address in 8-ball games too (ball in hand anywhere)
             continue;
         }
         g_rl.hits++;
@@ -2460,6 +3145,7 @@ void nineBallRuling(const nb::ShotFacts& f, const Snap& s) {
     else if (r.keepsTurn) sprintf_s(body, "%s: legal, %s down, shoots again. On: %d.", who, down, r.nextLowest);
     else sprintf_s(body, "%s: legal, nothing down, turn passes. On: %d.", who, r.nextLowest);
     hint("9-BALL", body, 4.0f);
+    if (!late9 && r.foul && !r.win && !g_byPlayer) bihArm("9-ball: the opponent's foul");  // vodkafix
 }
 
 void shotEnded(const Snap& s, ULONGLONG now) {
@@ -2573,6 +3259,10 @@ void follow(const SimRef& sim, const Snap& s, bool fresh, ULONGLONG now) {
     g_icReplaced = false;
     icWithdraw();
     rulesReset();
+    eightReset();  // vodkafix: a new game: no group, no ball in hand, the break still to come
+    bihReset();
+    g_boardShooter9 = -1;
+    trap::g_open8State = 0;
     g_cueSeen = true;
     g_byPlayer = true;
     g_youShots = g_oppShots = 0;
@@ -2627,6 +3317,17 @@ void leave(const char* why, const Snap* last) {
     rulesRestore8("the game was left");
     rulesReset();
     trap::gameLeft();
+    eightReset();  // vodkafix
+    bihReset();
+    trap::g_open8State = 0;
+    poolplus::board::clear();
+    g_boardShooter9 = -1;
+    walkReset();
+    g_ghForce = -1;  // vodkafix.6
+    g_ghDumped = false;
+    placeReset();  // vodkafix.7
+    caveSet(false);  // vodkafix.8
+    watchStop("the game ended");
     stopChoosing("the game ended");
     g_phase = kIdle;
     g_sim = SimRef{};
@@ -2755,8 +3456,13 @@ nb::ShotTable shotTable(const Snap& s) {
     return t;
 }
 
+void icPlanTick8(const Snap& s);
 // Each tick while following a 9-ball game: publish, keep or withdraw the plan.
 void icPlanTick(const Snap& s) {
+    if (g_phase == kWatch8) {  // vodkafix.7: the computer's 8-ball shots too
+        icPlanTick8(s);
+        return;
+    }
     if (!g_aiNine || g_aiOff || !trap::icActive() || g_phase != kPlay9 || g_inShot || g_cueSeen || s.cue || !g_prevValid) {
         icWithdraw();
         return;
@@ -2800,6 +3506,63 @@ void icPlanTick(const Snap& s) {
              nb::shotKindName(c.kind), lowest, c.heading, c.power, c.margin, c.cueIn ? "IN a pocket" : "up", c.cueRest.x, c.cueRest.y,
              c.risky ? ", risky" : "", c.cueNear ? ", near a pocket" : "", c.rejected,
              p.always ? "played whatever the computer aims at: difficulty " : "used only if its own line misses the ", p.always ? g_difficulty : lowest);
+}
+
+// vodkafix.7: the computer's 8-ball shot. The game's own 8-ball opponent picks its shots and its skill is the game's;
+// with ai_nine on, the plugin plans the computer's shot at the best ball of its group (or the 8 once its group is
+// down; any ball but the 8 on an open table), plays it at [ai] difficulty and hands it to the same intercept. Not on
+// the break, and not before the plugin has read the game's groups (the first hit).
+void icPlanTick8(const Snap& s) {
+    if (!g_aiNine || g_aiOff || !trap::icActive() || g_inShot || g_cueSeen || s.cue || !g_prevValid || g_shots < 1 || !g_eightSelf ||
+        g_eightShooter != 1) {
+        icWithdraw();
+        return;
+    }
+    nb::ShotTable now = shotTable(s);
+    if (!nb::sameTable(now, shotTable(g_prev), 0.0001f)) {
+        icWithdraw();
+        return;
+    }
+    if (g_icPlan.valid && g_icPlan.sim == g_sim.id && nb::sameTable(now, g_icPlan.table, 0.0005f)) return;
+    // the computer's balls: the other group from yours
+    int lo = 1, hi = 15;
+    bool eightOnly = g_eightOppOn8;
+    if (!eightOnly && g_eightYou == poolplus::board::kSolids) lo = 9;
+    if (!eightOnly && g_eightYou == poolplus::board::kStripes) hi = 7;
+    nb::ShotChoice best;
+    float bestScore = -1e9f;
+    for (int b = eightOnly ? 8 : lo; b <= (eightOnly ? 8 : hi); b++) {
+        if ((!eightOnly && b == 8) || !now.on[b]) continue;
+        nb::ShotChoice c = nb::chooseShot(now.pos, now.on, b);
+        if (c.kind == nb::kShotNone) continue;
+        float score = (c.kind == nb::kShotPot ? 100.0f : 0.0f) + c.margin - (c.cueIn ? 200.0f : 0.0f) - (c.risky ? 20.0f : 0.0f);
+        if (score > bestScore) {
+            bestScore = score;
+            best = c;
+            best.target = b;
+        }
+    }
+    if (best.kind == nb::kShotNone) {
+        icWithdraw();
+        return;
+    }
+    int target = best.target;
+    nb::ShotChoice c = skilled(now.pos, now.on, target, target, best);
+    nb::InterceptPlan p;
+    p.valid = true;
+    p.sim = g_sim.id;
+    p.target = target;
+    p.lowest = target;
+    p.table = now;
+    p.heading = c.heading;
+    p.power = c.power;
+    p.kind = c.kind;
+    p.always = true;  // in 8-ball every computer shot after the break is the plugin's, at [ai] difficulty
+    g_icPlan = p;
+    g_aiPlan = c;
+    trap::icPublish(p, g_sim.ptr);
+    logf("ai: 8-ball plan for the computer: %s at the %d (of %s), heading %.2f, power %.2f, margin %.1f, difficulty %d", nb::shotKindName(c.kind),
+         target, eightOnly ? "the 8" : lo == 9 ? "stripes" : hi == 7 ? "solids" : "an open table", c.heading, c.power, c.margin, g_difficulty);
 }
 
 // The trap's decisions since the last tick, to the log.
@@ -2881,6 +3644,73 @@ void aiTakeOver(const Snap& s) {
          "power %.2f, margin %.2f deg, path %.2f m, %s, from (%+.3f,%+.3f)",
          g_shots, theirs, s.heading, s.power, s.spin[0], s.spin[1], lowest, nb::shotKindName(plan.kind), plan.heading, plan.power, plan.margin,
          plan.length, how, b.b[0].x, b.b[0].y);
+    if (!nativeSetBall(g_sim.id, 0, wx, wy) || !nativeHit(g_sim.id, plan.heading, plan.power)) {
+        logf("ai: a call failed: off for the rest of this game");
+        g_aiOff = true;
+        return;
+    }
+    g_aiPlan = plan;
+    g_aiCheck = true;
+    g_aiTaken++;
+}
+
+// vodkafix.8: the computer's 8-ball shot, the 1.4 way (the intercept is off under VODKA: "code check 3 differs").
+// The best ball of the computer's group (the 8 once its group is down; any ball but the 8 on an open table), played
+// at [ai] difficulty, replayed one tick after the game's own hit as in 9-ball. Not the break.
+void aiTakeOver8(const Snap& s) {
+    if (!g_aiNine || g_aiOff || g_byPlayer || g_phase != kWatch8 || g_shots <= 1) return;
+    const Snap& b = g_before;
+    char why[160] = "";
+    float cx = s.b[0].x - b.b[0].x, cy = s.b[0].y - b.b[0].y;
+    if (s.frame < 0 || s.frame > 3) sprintf_s(why, "the hit was seen late (frame %d)", s.frame);
+    else if (!b.b[0].on || !s.b[0].on) sprintf_s(why, "the cue ball is not on the table");
+    else if (!sameObjectBalls(b, s)) sprintf_s(why, "an object ball has already moved");
+    else if (cx * cx + cy * cy > 0.30f * 0.30f) sprintf_s(why, "the cue ball has already gone %.2f m", std::sqrt(cx * cx + cy * cy));
+    if (why[0]) {
+        logf("ai: 8-ball shot %d is the computer's: left alone (%s)", g_shots, why);
+        return;
+    }
+    nb::XY balls[nb::kBalls];
+    bool on[nb::kBalls];
+    for (int i = 0; i < nb::kBalls; i++) {
+        balls[i] = nb::XY{b.b[i].x, b.b[i].y};
+        on[i] = b.b[i].on;
+    }
+    int lo = 1, hi = 15;
+    bool eightOnly = g_eightOppOn8;
+    if (!eightOnly && g_eightYou == poolplus::board::kSolids) lo = 9;
+    if (!eightOnly && g_eightYou == poolplus::board::kStripes) hi = 7;
+    if (!eightOnly) {  // its group all down: the 8 (the player object may lag)
+        bool any = false;
+        for (int i = lo; i <= hi; i++)
+            if (i != 8 && on[i]) any = true;
+        if (!any && (lo == 9 || hi == 7)) eightOnly = true;
+    }
+    nb::ShotChoice best;
+    float bestScore = -1e9f;
+    for (int t = eightOnly ? 8 : lo; t <= (eightOnly ? 8 : hi); t++) {
+        if ((!eightOnly && t == 8) || !on[t]) continue;
+        nb::ShotChoice c = nb::chooseShot(balls, on, t);
+        if (c.kind == nb::kShotNone) continue;
+        float score = (c.kind == nb::kShotPot ? 100.0f : 0.0f) + c.margin - (c.cueIn ? 200.0f : 0.0f) - (c.risky ? 20.0f : 0.0f);
+        if (score > bestScore) {
+            bestScore = score;
+            best = c;
+            best.target = t;
+        }
+    }
+    if (best.kind == nb::kShotNone) {
+        logf("ai: 8-ball shot %d: no shot worked out for the computer: its own shot stands", g_shots);
+        return;
+    }
+    int target = best.target;
+    nb::ShotChoice plan = skilled(balls, on, target, target, best);
+    float wx, wy;
+    toWorld(b, b.b[0].x, b.b[0].y, wx, wy);
+    logf("ai: 8-ball shot %d: the computer aimed at slot %d (heading %.2f, power %.2f); ours: %s at the %d (%s), heading %.2f, power %.2f, "
+         "margin %.1f, difficulty %d",
+         g_shots, nb::firstContact(balls, on, s.heading), s.heading, s.power, nb::shotKindName(plan.kind), target,
+         eightOnly ? "the 8" : lo == 9 ? "stripes" : hi == 7 ? "solids" : "open table", plan.heading, plan.power, plan.margin, g_difficulty);
     if (!nativeSetBall(g_sim.id, 0, wx, wy) || !nativeHit(g_sim.id, plan.heading, plan.power)) {
         logf("ai: a call failed: off for the rest of this game");
         g_aiOff = true;
@@ -2999,6 +3829,359 @@ void play9Tick(const Snap& s, ShotEvent ev, ULONGLONG now) {
     }
 }
 
+// vodkafix: the 8-ball game, each tick. Any read that fails is simply skipped; the game is never stopped for it.
+void eightTick(const Snap& s, ShotEvent ev, ULONGLONG now) {
+    nb::take::View v;
+    bool haveV = false;
+    if (g_eightSelf) {
+        char why[160];
+        haveV = nb::take::readView([](uint64_t a, void* out, size_t n) { return rd(static_cast<uintptr_t>(a), out, n); }, g_eightSelf, v, why,
+                                   sizeof(why)) == nullptr;
+    }
+    // your group, read four times a second, so it shows as soon as it is given out
+    if (haveV && now >= g_eightNextRead) {
+        g_eightNextRead = now + 250;
+        eightGroupSeen(v.group[0]);
+    }
+    if (haveV) {
+        auto asBoard = [](int32_t g) { return g == nb::take::kSolids ? poolplus::board::kSolids : g == nb::take::kStripes ? poolplus::board::kStripes : 0; };
+        if (asBoard(v.group[0])) g_eightYou = asBoard(v.group[0]);
+        else if (!g_eightYou && asBoard(v.group[1])) g_eightYou = asBoard(v.group[1]) == poolplus::board::kSolids ? poolplus::board::kStripes : poolplus::board::kSolids;
+        g_eightYouOn8 = v.group[0] == nb::take::kOnThe8;
+        g_eightOppOn8 = v.group[1] == nb::take::kOnThe8;
+        if (!g_inShot) g_eightShooter = v.shooterSide();
+    }
+    if (ev == kStarted) {
+        g_e8 = EightShot{};
+        g_e8.armed = true;
+        g_e8.hitMs = now;
+        g_e8.side = haveV ? v.shooterSide() : (g_byPlayer ? 0 : 1);
+        int onBefore = 0;
+        for (int i = 1; i < nb::kBalls; i++) onBefore += g_before.b[i].on ? 1 : 0;
+        g_e8.isBreak = onBefore == 15;
+        g_e8.group = haveV && g_e8.side >= 0 ? v.group[g_e8.side] : nb::take::kOpen;
+    }
+    if (!g_e8.armed || !haveV) return;
+    if (ev == kEnded) g_e8.endMs = now;
+    if (g_e8.wrote && !g_e8.checked && g_e8.endMs && now - g_e8.endMs > 2500 && !g_inShot) {
+        g_e8.checked = true;
+        bool passed = v.shooterSide() != g_e8.side;
+        logf("8-ball: rail rule: after the foul write the turn %s", passed ? "passed (the game took the foul)" : "did NOT pass (the game ignored the write)");
+        (void)passed;  // vodkafix.6: log only (the side read here can lag the game's ruling)
+    }
+    // vodkafix.3: the bar game calls a foul when a ball of the other group goes down, even after a legal first contact.
+    // Real 8-ball: no foul (the turn passes unless one of yours went down too). While the shot runs and for a moment
+    // after it, bit 5 is taken back when everything else about the shot was legal.
+    if (g_xOppPot && !g_e8.isBreak && !g_e8.wrote && g_e8.cleared < 40 && (v.flags & nb::take::kFoul) && (g_inShot || (g_e8.endMs && now - g_e8.endMs < 2000)) &&
+        now >= g_e8.nextFoulLook) {
+        g_e8.nextFoulLook = now + 50;
+        nb::ShotFacts f;
+        if (readFacts(f, false)) {
+            int first = f.firstHit;
+            bool firstOk = first >= 1 && first <= 15 &&
+                           (g_e8.group == nb::take::kSolids   ? first <= 7
+                            : g_e8.group == nb::take::kStripes ? first >= 9
+                            : g_e8.group == nb::take::kOnThe8  ? first == 8
+                                                               : first != 8);
+            bool scratch = f.pocketEv[0] || (g_before.b[0].on && !s.b[0].on);
+            bool eightDown = f.pocketEv[8] || (g_before.b[8].on && !s.b[8].on);
+            bool otherDown = false, offBed = false;
+            for (int i = 1; i < nb::kBalls; i++) {
+                if (i == 8) continue;
+                bool mine = g_e8.group == nb::take::kSolids ? i <= 7 : g_e8.group == nb::take::kStripes ? i >= 9 : true;
+                if (f.pocketEv[i] && !mine) otherDown = true;
+                if (!f.pocketEv[i] && g_before.b[i].on && !s.b[i].on) offBed = true;
+            }
+            bool groupsSet = g_e8.group == nb::take::kSolids || g_e8.group == nb::take::kStripes;
+            if (groupsSet && firstOk && otherDown && !scratch && !eightDown && !offBed) {
+                char when[96];
+                sprintf_s(when, "8-ball shot %d: own group first, the other group potted", g_shots);
+                if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, v.flags & ~nb::take::kFoul,
+                                               "game flags: bit 5 taken back (potting the other group is no foul)"}, when)) {
+                    if (g_e8.cleared++ == 0 && g_e8.side == 0) hint("8-BALL", "No foul: you hit your own ball first. Their ball stays down.", 4.0f);
+                    if (g_e8.cleared == 1 && g_e8.side == 1) hint("8-BALL", "No foul: they hit their own ball first. Your ball stays down.", 4.0f);
+                    v.flags &= ~nb::take::kFoul;
+                    g_e8.oppFoul = false;  // it was no foul after all: no ball in hand for anyone
+                }
+            }
+        }
+    }
+    // the opponent's foul, as the game rules it (bit 5 is set while the balls move or when they stop, and cleared when
+    // the turn passes): ball in hand for you once the turn is yours
+    if (g_e8.side == 1 && (v.flags & nb::take::kFoul)) g_e8.oppFoul = true;
+    if (g_e8.oppFoul && !g_inShot && v.shooterSide() == 0) {
+        g_e8.oppFoul = false;
+        bihArm("8-ball: the opponent's foul");
+    }
+    // the rail rule: after the first contact a ball must go into a pocket or touch a cushion (not on the break)
+    if (!g_xRail8 || g_e8.isBreak || !g_inShot || !(v.flags & nb::take::kInMotion)) return;
+    float speed = 0.0f;
+    for (int i = 0; i < nb::kBalls; i++)
+        if (s.b[i].on) speed = std::max(speed, std::hypot(s.b[i].vx, s.b[i].vy));
+    ULONGLONG since = now - g_e8.hitMs;
+    if (!g_e8.nearRest && speed < 0.10f && since > 300) g_e8.nearRest = true;
+    if (!g_e8.nearRest) return;  // the shot's events are read only once the balls are about to stop
+    nb::ShotFacts f;
+    if (!readFacts(f, false)) return;
+    bool potted = false, offBed = false;
+    for (int i = 1; i < nb::kBalls; i++) {
+        if (f.pocketEv[i]) potted = true;
+        else if (g_before.b[i].on && !s.b[i].on) offBed = true;
+    }
+    bool scratch = f.pocketEv[0] || (g_before.b[0].on && !s.b[0].on);
+    bool noRail = f.firstHit >= 0 && !potted && !offBed && !scratch && !f.railAfter;
+    char when[96];
+    if (noRail && !g_e8.wrote && !(v.flags & nb::take::kFoul)) {
+        sprintf_s(when, "8-ball shot %d (+%llu ms): no rail after contact", g_shots, static_cast<unsigned long long>(since));
+        uint32_t want = (v.flags | nb::take::kFoul) & ~nb::take::kLegalPot;
+        if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, want, "game flags: bit 5 foul (no rail after contact)"}, when)) {
+            g_e8.wrote = true;
+            if (g_e8.side == 1) g_e8.oppFoul = true;
+            hint("8-BALL", g_e8.side == 1 ? "Opponent: foul, no rail after contact. You have ball in hand."
+                                         : "You: foul, no rail after contact. Opponent has ball in hand.", 4.0f);
+        }
+    } else if (g_e8.wrote && f.railAfter && !potted && !offBed && !scratch && (v.flags & nb::take::kFoul)) {
+        // a ball touched a cushion after all (it was still rolling): the foul we set is taken back
+        sprintf_s(when, "8-ball shot %d (+%llu ms): a cushion after all", g_shots, static_cast<unsigned long long>(since));
+        if (rulesWrite(nb::take::Write{v.game + nb::take::kGameFlags, 4, v.flags, v.flags & ~nb::take::kFoul, "game flags: bit 5 taken back"}, when)) {
+            g_e8.wrote = false;
+            if (g_e8.side == 1) g_e8.oppFoul = false;
+            hint("8-BALL", "A cushion after all: no foul.", 3.0f);
+        }
+    }
+}
+
+// vodkafix: ball in hand anywhere, each tick of a 9-ball or 8-ball game.
+void bihTick(const Snap& s, ShotEvent ev, ULONGLONG now) {
+    if (ev == kStarted) {
+        if (g_bih.armed) logf("ball in hand: over (a hit)");
+        bihReset();
+        return;
+    }
+    if (!g_xBih || !g_bih.armed || g_inShot || !s.b[0].on) return;
+    // 3.0.0-vodkafix.3: no longer waits for the game's "cue up" flag (it flickers while the game runs its own
+    // ball-in-hand placement); armed means it is your shot until your next hit.
+    if (!g_bih.armedMs) g_bih.armedMs = now;
+    if (g_pmOpen) {
+        g_bih.lastMs = now;
+        return;
+    }
+    if (!g_bih.told) {
+        g_bih.told = true;
+        hint("BALL IN HAND", g_bih.test ? "Test: I J K L moves the cue ball (up = up on screen). H again drops it."
+                                        : "A on the cue ball, then the left stick moves it anywhere (up = up on screen).",
+             6.0f);
+    }
+    float dt = g_bih.lastMs ? static_cast<float>(now - g_bih.lastMs) / 1000.0f : 0.0f;
+    g_bih.lastMs = now;
+    dt = std::min(dt, 0.05f);
+    Pad p = readPad();
+    bool kr = keyHeld(VK_NUMPAD6) || keyHeld('L'), kl = keyHeld(VK_NUMPAD4) || keyHeld('J');
+    bool ku = keyHeld(VK_NUMPAD8) || keyHeld('I'), kd = keyHeld(VK_NUMPAD2) || keyHeld('K');
+    // vodkafix.6: no D-pad (in the game, down cycles the camera and right switches character)
+    float sx = static_cast<float>((kr ? 1 : 0) - (kl ? 1 : 0));
+    float sy = static_cast<float>((ku ? 1 : 0) - (kd ? 1 : 0));
+    // The left stick too, but only while the game's own "move cue ball" mode is on (A on the cue ball after a foul).
+    // vodkafix.5: that mode is seen by the game moving the cue ball itself; the stick walks you otherwise (vodkafix.4
+    // took the stick whenever the cue was down, so the ball followed you round the table). The game moves the ball
+    // with the same stick by its own camera; that move is undone below (from = target).
+    nb::XY now0{s.b[0].x, s.b[0].y};
+    bool gameMoved = g_bih.placed ? nb::cueMoved(g_bih.target, true, now0.x, now0.y, 0.002f)
+                                  : g_bih.haveSeen && nb::cueMoved(g_bih.seen, true, now0.x, now0.y, 0.002f);
+    if (gameMoved) {
+        if (!g_bih.gameMoveMs || now - g_bih.gameMoveMs > 2000) logf("ball in hand: the game's own \"move cue ball\" mode seen");
+        g_bih.gameMoveMs = now;
+    }
+    g_bih.seen = now0;
+    g_bih.haveSeen = true;
+    float mag = std::hypot(p.lx, p.ly);
+    bool placing = g_bih.gameMoveMs && now - g_bih.gameMoveMs < 500;
+    bool stick = placing && mag > 0.25f && sx == 0.0f && sy == 0.0f;
+    if (stick) {
+        float m = std::min(1.0f, (mag - 0.25f) / 0.75f) / mag;
+        sx = p.lx * m;
+        sy = p.ly * m;
+    }
+    if ((sx || sy) && !g_bih.inputSeen) {
+        g_bih.inputSeen = true;
+        logf("ball in hand: input seen (%s%s%s); cue flag %d", "",
+             (kr || kl || ku || kd) ? " keyboard" : "", stick ? " left stick" : "", s.cue);
+    }
+    if (!g_bih.inputSeen && !g_bih.stuckLogged && now - g_bih.armedMs > 8000) {
+        g_bih.stuckLogged = true;
+        int xi = 0;
+        for (DWORD i = 0; i < XUSER_MAX_COUNT; i++) {
+            XINPUT_STATE st{};
+            if (XInputGetState(i, &st) == ERROR_SUCCESS) xi++;
+        }
+        logf("ball in hand: 8 s and no direction pressed seen: DualSense HID %s, XInput pads %d (if you pressed the D-pad, the plugin "
+             "cannot see your controller: use the numpad or I J K L)", g_dsValid ? "read" : "not read", xi);
+    }
+    nb::XY others[nb::kBalls];
+    int m = 0;
+    for (int i = 1; i < nb::kBalls; i++)
+        if (s.b[i].on) others[m++] = nb::XY{s.b[i].x, s.b[i].y};
+    nb::XY cur{s.b[0].x, s.b[0].y};
+    if ((sx != 0.0f || sy != 0.0f) && dt > 0.0f) {
+        // screen directions from the camera's yaw (radians, as the overhead camera uses it), then into the table's axes
+        auto rot = g_inv.try_call<vise::Vec3>(N::CAMERA::GET_FINAL_RENDERED_CAM_ROT, int32_t{2});
+        if (!rot.has_value()) {
+            if (!g_bih.stuckLogged) logf("ball in hand: the camera's rotation could not be read");
+            g_bih.stuckLogged = true;
+            return;
+        }
+        float yaw = rot->z;
+        float wx = std::cos(yaw) * sx - std::sin(yaw) * sy;  // right * sx + forward * sy
+        float wy = std::sin(yaw) * sx + std::cos(yaw) * sy;
+        float len = std::hypot(wx, wy);
+        if (len < 1e-4f) return;
+        float step = g_xBihSpeed * dt * std::min(1.0f, len) / len;  // full speed at full tilt (a diagonal D-pad is not faster)
+        wx *= step;
+        wy *= step;
+        float rl = std::hypot(s.right[0], s.right[1]), fl = std::hypot(s.fwd[0], s.fwd[1]);
+        if (rl < 1e-4f || fl < 1e-4f) return;
+        float tdx = (wx * s.right[0] + wy * s.right[1]) / (rl * rl);  // toWorld's inverse (right and fwd at right angles)
+        float tdy = (wx * s.fwd[0] + wy * s.fwd[1]) / (fl * fl);
+        // from where we last put it: whatever the game did to it since (its own stick move) does not count
+        nb::XY from = g_bih.placed ? g_bih.target : cur;
+        nb::XY tries[3] = {{from.x + tdx, from.y + tdy}, {from.x + tdx, from.y}, {from.x, from.y + tdy}};
+        bool moved = false;
+        for (nb::XY to : tries) {
+            to.x = std::clamp(to.x, -nb::kCueMaxX, nb::kCueMaxX);
+            to.y = std::clamp(to.y, -nb::kCueMaxY, nb::kCueMaxY);
+            if (std::fabs(to.x - from.x) < 1e-5f && std::fabs(to.y - from.y) < 1e-5f) continue;
+            if (!nb::cueSpotFree(others, m, to)) continue;
+            float px, py;
+            toWorld(s, to.x, to.y, px, py);
+            if (!nativeSetBall(g_sim.id, 0, px, py)) {
+                logf("ball in hand: the call failed: off until the next shot");
+                g_bih.armed = false;
+                return;
+            }
+            if (!g_bih.placed) logf("ball in hand: you move the cue ball (from (%+.3f,%+.3f))", from.x, from.y);
+            g_bih.placed = true;
+            g_bih.target = to;
+            g_bih.putAt = now;
+            g_bih.fixes = 0;
+            moved = true;
+            break;
+        }
+        if (!moved && !g_bih.placed && !g_bih.stuckLogged) {
+            g_bih.stuckLogged = true;
+            logf("ball in hand: a direction is held but no free spot that way from (%+.3f,%+.3f)", from.x, from.y);
+        }
+        return;
+    }
+    // Not moving: if the game took the cue ball away from where you left it, put it back (a few times at most).
+    if (g_bih.placed && !placing && now - g_bih.putAt > 100 && nb::cueMoved(g_bih.target, s.b[0].on, cur.x, cur.y) && g_bih.fixes < 8 &&
+        nb::cueSpotFree(others, m, g_bih.target)) {
+        float px, py;
+        toWorld(s, g_bih.target.x, g_bih.target.y, px, py);
+        g_bih.fixes++;
+        logf("ball in hand: the game moved the cue ball to (%+.3f,%+.3f): back to (%+.3f,%+.3f) (try %d)", cur.x, cur.y, g_bih.target.x,
+             g_bih.target.y, g_bih.fixes);
+        if (nativeSetBall(g_sim.id, 0, px, py)) g_bih.putAt = now;
+    }
+}
+
+// vodkafix: the scoreboard's copy of the game (drawn by VISE's overlay while the overhead view is up), and the G key:
+// with the overhead view up it hides / shows the board; without it, in 8-ball, it shows your group as a notice.
+// vodkafix: walk_speed. Between shots the game walks your character round the table to the cue ball; the move rate
+// override (set again every frame, as the game wants it) makes that walk faster. Back to 1 when the game ends.
+void walkTick() {
+    if (g_xWalk <= 1.01f) return;
+    auto me = g_inv.try_call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+    if (!me.has_value() || !me->valid()) return;
+    g_inv.invoke_void(N::PED::SET_PED_MOVE_RATE_OVERRIDE, *me, g_xWalk);
+    if (!g_walkSet) logf("walk: your character walks round the table at %.1fx (walk_speed)", g_xWalk);
+    g_walkSet = true;
+}
+// vodkafix.4: research for "walk round the table freely": how the game moves your character between shots (normal
+// walking, which a script could take over, or an animation along the table). Up to 80 lines a game, only while
+// the character moves. [vodkafix] log_walk = 0 turns it off.
+int g_walkLines = 0;
+ULONGLONG g_walkNext = 0;
+Vec3 g_walkLast{};
+bool g_walkHave = false;
+void walkLog(ULONGLONG now) {
+    if (!g_xWalkLog || g_walkLines >= 80 || now < g_walkNext) return;
+    g_walkNext = now + 200;
+    auto me = g_inv.try_call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+    if (!me.has_value() || !me->valid()) return;
+    auto c = g_inv.try_call<Vec3>(N::ENTITY::GET_ENTITY_COORDS, *me, false);
+    if (!c.has_value()) return;
+    float moved = g_walkHave ? std::hypot(c->x - g_walkLast.x, c->y - g_walkLast.y) : 0.0f;
+    bool first = !g_walkHave;
+    g_walkLast = *c;
+    g_walkHave = true;
+    if (!first && moved < 0.02f) return;
+    auto hd = g_inv.try_call<float>(N::ENTITY::GET_ENTITY_HEADING, *me);
+    auto sp = g_inv.try_call<float>(N::ENTITY::GET_ENTITY_SPEED, *me);
+    auto wk = g_inv.try_call<bool>(N::TASK::IS_PED_WALKING, *me);
+    auto st = g_inv.try_call<bool>(N::TASK::IS_PED_STILL, *me);
+    auto mb = g_inv.try_call<float>(N::TASK::GET_PED_DESIRED_MOVE_BLEND_RATIO, *me);
+    auto at = g_inv.try_call<bool>(N::ENTITY::IS_ENTITY_ATTACHED, *me);
+    g_walkLines++;
+    logf("walk: (%.2f,%.2f,%.2f) heading %.1f, moved %.2f m in 0.2 s, speed %.2f, walking %d, still %d, move blend %.2f, attached %d%s",
+         c->x, c->y, c->z, hd.value_or(-1.0f), moved, sp.value_or(-1.0f), wk.value_or(false), st.value_or(false), mb.value_or(-1.0f),
+         at.value_or(false), g_inShot ? " (shot in motion)" : "");
+}
+
+void walkReset() {
+    g_walkLines = 0;
+    g_walkHave = false;
+    if (!g_walkSet) return;
+    g_walkSet = false;
+    auto me = g_inv.try_call<NativeHandle>(N::PLAYER::PLAYER_PED_ID);
+    if (me.has_value() && me->valid()) g_inv.invoke_void(N::PED::SET_PED_MOVE_RATE_OVERRIDE, *me, 1.0f);
+}
+
+void boardTick(const Snap& s) {
+    namespace bd = poolplus::board;
+    static bool keyWas = false;
+    bool down = g_xGroupKey && keyHeld(g_xGroupKey);
+    if (down && !keyWas) {
+        if (g_xBoard && bd::g_overhead) bd::g_hidden = !bd::g_hidden;
+        else if (g_xGroup && g_phase == kWatch8) hint("8-BALL", eightGroupLine(g_eightGroup), 3.0f);
+    }
+    keyWas = down;
+    static bool testWas = false;
+    bool test = g_xBihTestKey && keyHeld(g_xBihTestKey);
+    if (false && test && !testWas && !g_inShot && (g_phase == kWatch8 || g_phase == kPlay9)) {  // vodkafix.7: retired
+        if (g_bih.armed && g_bih.test) {  // vodkafix.5: H again drops the ball where it is
+            logf("ball in hand: dropped (the test key again)");
+            hint("BALL IN HAND", "Dropped.", 2.0f);
+            bihReset();
+        } else if (!g_bih.armed) {
+            bihArm("the test key");
+            g_bih.test = true;
+        }
+    }
+    testWas = test;
+    if (!g_xBoard) return;
+    bd::State b;
+    b.game = true;
+    b.nine = g_nine && (g_phase == kPlay9 || g_phase == kPre || g_phase == kOver9);
+    if (b.nine) {
+        for (int n = 1; n <= 9; n++) {
+            int slot = g_roles.slotOf(n);
+            b.on[n] = slot >= 0 && s.b[slot].on;
+            if (!b.nineOn && b.on[n]) b.nineOn = n;
+        }
+        if (g_inShot) g_boardShooter9 = g_byPlayer ? 0 : 1;
+        else if (s.cue) g_boardShooter9 = 0;
+        else if (g_rl.expectSide >= 0) g_boardShooter9 = g_rl.expectSide;
+        b.shooter = g_boardShooter9;
+    } else {
+        for (int n = 1; n < nb::kBalls; n++) b.on[n] = s.b[n].on;
+        b.you = g_eightYou;
+        b.youOn8 = g_eightYouOn8;
+        b.oppOn8 = g_eightOppOn8;
+        b.shooter = g_eightShooter;
+    }
+    bd::publish(b);
+}
+
 void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     const SimRef* mine = nullptr;
     for (int i = 0; i < n; i++)
@@ -3020,6 +4203,22 @@ void engagedTick(const SimRef* sims, int n, ULONGLONG now) {
     ShotEvent ev = trackShot(s, now);
     if (!g_leftRack && !isDefaultRack(s)) g_leftRack = true;
     rulesTick(s, ev, now);
+    if (g_phase == kWatch8) {  // vodkafix
+        if (ev == kStarted && !trap::icActive()) aiTakeOver8(s);  // vodkafix.8: the computer's skill in 8-ball, the 1.4 way
+        if (g_aiCheck && ev == kNone) aiVerify(s);
+        eightTick(s, ev, now);
+    }
+    else eightReset();
+    if (g_phase == kWatch8 || g_phase == kPlay9) placeTick(s, ev, now);  // vodkafix.7 (bihTick: the 3.0.0-vodkafix.3-.6 mover, retired)
+    else placePatch(false, "not in a game");
+    if (g_phase != kIdle) {  // vodkafix
+        boardTick(s);
+        walkTick();
+        walkLog(now);
+        ghTick();
+        caveTick(s);  // vodkafix.8
+        watchTick(s, now);
+    }
     switch (g_phase) {
         case kPre:
             if (ev == kEnded) shotEnded(s, now);  // a hit that moved nothing
@@ -3123,9 +4322,167 @@ void nativeOnlyTick() {
     }
 }
 
+// ---- vodkafix.5: the settings menu (F2) ------------------------------------------------------------------
+// Every Pool+ fix as a row: arrows (or the numpad, or the D-pad) choose and change, the change is used at once and
+// saved to PoolPlus.ini. Drawn by VISE's overlay (src\common\board.hpp).
+void iniWriteF(const wchar_t* sec, const wchar_t* key, float value) {
+    wchar_t v[24];
+    swprintf_s(v, L"%.2f", value);
+    WritePrivateProfileStringW(sec, key, v, g_ini.c_str());
+}
+
+struct MenuRow {
+    const char* label;
+    const char* note;
+    void (*show)(char* out, size_t n);
+    void (*change)(int dir);
+};
+
+const char* onOff(bool b) { return b ? "On" : "Off"; }
+void flipVf(bool& b, const wchar_t* key) {
+    b = !b;
+    iniWrite(L"vodkafix", key, b ? 1 : 0);
+}
+
+const MenuRow kMenu[] = {
+    {"Computer skill", "0 = beginner, 35 = casual, 70 = club player, 100 = near perfect. The mod plays the computer's shots, 8-ball and 9-ball.",
+     [](char* o, size_t n) { snprintf(o, n, "%d", g_difficulty); },
+     [](int d) {
+         g_difficulty = nb::clampDifficulty(g_difficulty + 5 * d);
+         iniWrite(L"ai", L"difficulty", g_difficulty);
+     }},
+    {"Scoreboard in overhead view", "The bar of both players' balls while the B view is up. G hides it for now.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xBoard)); },
+     [](int) {
+         flipVf(g_xBoard, L"scoreboard");
+         poolplus::board::g_enabled = g_xBoard;
+     }},
+    {"Group notice", "\"You are SOLIDS\" pops up when groups are given (not over the scoreboard).",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xGroup)); }, [](int) { flipVf(g_xGroup, L"group_indicator"); }},
+    {"Ball in hand anywhere", "The game's own \"move cue ball\" (A, stick, A) works on the whole table, not just behind the head string.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xBih)); },
+     [](int) {
+         flipVf(g_xBih, L"ball_in_hand_anywhere");
+         if (!g_xBih) placePatch(false, "turned off in the menu");
+     }},
+    {"Ball in hand speed (overhead)", "How fast the stick moves the cue ball in the overhead view (metres per second).",
+     [](char* o, size_t n) { snprintf(o, n, "%.1f", g_xBihSpeed); },
+     [](int d) {
+         g_xBihSpeed = std::clamp(std::round((g_xBihSpeed + 0.1f * d) * 10.0f) / 10.0f, 0.1f, 2.0f);
+         iniWriteF(L"vodkafix", L"ball_in_hand_speed", g_xBihSpeed);
+     }},
+    {"Open table after the break", "The break never decides solids / stripes. From the next game.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xOpen8)); },
+     [](int) {
+         flipVf(g_xOpen8, L"open_table_8ball");
+         trap::g_open8 = g_xOpen8;
+     }},
+    {"Cushion after contact", "After the first hit a ball must go in or touch a cushion, or it is a foul. (9-ball: always on.)",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xRail8)); }, [](int) { flipVf(g_xRail8, L"rail_rule_8ball"); }},
+    {"Potting their ball is legal", "Hit your own ball first and their ball can drop: no foul, the turn passes.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xOppPot)); }, [](int) { flipVf(g_xOppPot, L"legal_opponent_pot_8ball"); }},
+    {"Aim line: object ball path", "The game's line of where the ball you hit will go.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", g_cpObj.bad ? "n/a" : g_xHideObjPath ? "Hidden" : "Shown"); },
+     [](int) { flipVf(g_xHideObjPath, L"hide_object_path"); }},
+    {"Aim line: cue ball after contact", "The game's line of where the cue ball goes after it hits. The line to the ball and banks stay.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", g_cpCue.bad ? "n/a" : g_xHideCuePath ? "Hidden" : "Shown"); },
+     [](int) { flipVf(g_xHideCuePath, L"hide_cue_path"); }},
+    {"Lit ball: direct hits only", "A ball lights up only when the cue ball meets it first, straight. Not through a bank or past another ball.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", g_cave.bad ? "n/a" : onOff(g_xDirectHighlight)); },
+     [](int) { flipVf(g_xDirectHighlight, L"direct_highlight_only"); }},
+    {"Overhead view: controller button", "The game's own camera change is on R3 too. Off = keyboard key only (B by default).",
+     [](char* o, size_t n) {
+         int b = poolplus::camera::padButton();
+         snprintf(o, n, "%s", b == 1 ? "R3" : b == 2 ? "L3" : "Off");
+     },
+     [](int d) { poolplus::camera::setPadButton((poolplus::camera::padButton() + (d > 0 ? 1 : 2)) % 3); }},
+    {"Watch the computer's shots", "On its turn, a wide view of the table instead of the close-up of the opponent's face.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_xWatchCpu)); }, [](int) { flipVf(g_xWatchCpu, L"watch_computer"); }},
+    {"Overhead view stays up", "Keep the B view when you aim or shoot, instead of the game's own camera.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(poolplus::camera::stayOn())); },
+     [](int) { poolplus::camera::setStayOn(!poolplus::camera::stayOn()); }},
+    {"Overhead view height", "Higher = the aim lines match the balls better. Too high: the room goes dark.",
+     [](char* o, size_t n) { snprintf(o, n, "%.2f m", poolplus::camera::height()); },
+     [](int d) { poolplus::camera::setHeight(poolplus::camera::height() + 0.25f * d); }},
+    {"Ball highlight", "The mod's light over the ball you are on (9-ball), at the start of your turn.",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_marker)); },
+     [](int) {
+         g_marker = !g_marker;
+         iniWrite(L"nineball", L"ball_marker", g_marker ? 1 : 0);
+     }},
+    {"Shot call messages", "The \"You: legal, 3 down\" / foul messages after each shot (9-ball).",
+     [](char* o, size_t n) { snprintf(o, n, "%s", onOff(g_hud)); },
+     [](int) {
+         g_hud = !g_hud;
+         iniWrite(L"nineball", L"hud", g_hud ? 1 : 0);
+     }},
+};
+constexpr int kMenuCount = static_cast<int>(sizeof(kMenu) / sizeof(kMenu[0]));
+static_assert(kMenuCount <= poolplus::board::kMenuRows, "more rows than the overlay holds");
+
+int g_pmSel = 0;
+bool g_pmWasKey = false;
+int g_pmHeld = 0;  // the direction held: 1 up, 2 down, 3 left, 4 right
+ULONGLONG g_pmRepeatAt = 0;
+
+void pmTick(ULONGLONG now) {
+    if (!g_xMenuKey) return;
+    bool key = keyHeld(g_xMenuKey) && !keyHeld(VK_CONTROL);  // vodkafix.9: Ctrl+F2 is the master switch
+    if (key && !g_pmWasKey) {
+        g_pmOpen = !g_pmOpen;
+        g_pmHeld = 0;
+        logf("menu: %s", g_pmOpen ? "open" : "closed");
+        if (!g_pmOpen) poolplus::board::publishMenu(poolplus::board::Menu{});
+    }
+    g_pmWasKey = key;
+    if (!g_pmOpen) return;
+    if (keyHeld(VK_BACK) || keyHeld(VK_ESCAPE)) {
+        g_pmOpen = false;
+        poolplus::board::publishMenu(poolplus::board::Menu{});
+        return;
+    }
+    Pad p = readPad();
+    int dir = (keyHeld(VK_UP) || keyHeld(VK_NUMPAD8) || p.up)       ? 1
+            : (keyHeld(VK_DOWN) || keyHeld(VK_NUMPAD2) || p.down)   ? 2
+            : (keyHeld(VK_LEFT) || keyHeld(VK_NUMPAD4) || p.left)   ? 3
+            : (keyHeld(VK_RIGHT) || keyHeld(VK_NUMPAD6) || p.right) ? 4
+                                                                    : 0;
+    bool act = false;
+    if (dir != g_pmHeld) {
+        g_pmHeld = dir;
+        g_pmRepeatAt = now + 400;
+        act = dir != 0;
+    } else if (dir && now >= g_pmRepeatAt) {
+        g_pmRepeatAt = now + 110;
+        act = true;
+    }
+    if (act) {
+        if (dir == 1) g_pmSel = (g_pmSel + kMenuCount - 1) % kMenuCount;
+        if (dir == 2) g_pmSel = (g_pmSel + 1) % kMenuCount;
+        if (dir == 3 || dir == 4) {
+            kMenu[g_pmSel].change(dir == 4 ? 1 : -1);
+            char v[24];
+            kMenu[g_pmSel].show(v, sizeof(v));
+            logf("menu: %s -> %s (saved in PoolPlus.ini)", kMenu[g_pmSel].label, v);
+        }
+    }
+    poolplus::board::Menu m;
+    m.open = true;
+    m.rows = kMenuCount;
+    m.sel = g_pmSel;
+    for (int i = 0; i < kMenuCount; i++) {
+        snprintf(m.label[i], sizeof(m.label[i]), "%s", kMenu[i].label);
+        kMenu[i].show(m.value[i], sizeof(m.value[i]));
+    }
+    snprintf(m.note, sizeof(m.note), "%s", kMenu[g_pmSel].note);
+    snprintf(m.keys, sizeof(m.keys), "Up/Down choose   Left/Right change   F2 close");
+    poolplus::board::publishMenu(m);
+}
+
 void VISE_CALL onTick(void*, double) {
     if (!g_inv.ready()) return;
     ULONGLONG now = GetTickCount64();
+    pmTick(now);  // vodkafix.5
     hudTick(now);
     // settingsTick(now): the vise-menu page is off since Pool+ 3.0.0; PoolPlus.ini alone sets difficulty etc.
     trap::tick(now);
@@ -3137,6 +4494,7 @@ void VISE_CALL onTick(void*, double) {
         if (g_mem == kMemNo) nativeOnlyTick();
         return;
     }
+    aimLinesTick();  // vodkafix.8
     SimRef sims[8];
     int n = listSims(sims, 8);
     if (n < 0) {
@@ -3156,6 +4514,8 @@ void VISE_CALL onTick(void*, double) {
 
 namespace poolplus::nineball {
 
+bool inPoolGame() { return g_host && g_phase != kIdle; }
+
 void attach(const vise::Host& api, HMODULE module, const std::wstring& ini) {
     g_module = module;
     g_ini = ini;
@@ -3168,6 +4528,7 @@ void attach(const vise::Host& api, HMODULE module, const std::wstring& ini) {
     research::g_probeCells = g_probeList;
     trap::g_resOn = g_trapWanted;
     trap::g_rulesOn = g_rulesWanted;
+    trap::g_open8 = g_xOpen8;
     trap::g_icWanted = g_aiNine && g_aiIntercept;
     g_host = api;
     g_inv.bind(api);
@@ -3208,6 +4569,10 @@ void stop(const char* why) {
 void detach() {
     if (!g_host) return;
     hidClose();
+    codePatch(g_cpObj, false);  // vodkafix.8: the game's aim lines as they were
+    codePatch(g_cpCue, false);
+    caveSet(false);
+    placePatch(false, "the plugin unloads");
     trap::shutdown();
     mailboxClose();
     research::close();
